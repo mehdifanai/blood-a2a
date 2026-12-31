@@ -45,7 +45,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           blood check
-          blood test
+          blood test --release
           blood build --release --opt 3 --lto full -o "dist/blood-a2a-server-${{ matrix.target_label }}" examples/a2a_server.blood
           if [ "${{ matrix.build_wasm }}" = "true" ]; then
             blood build --release --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o dist/blood_a2a.wasm blood_a2a_wasm.a2a_dispatch

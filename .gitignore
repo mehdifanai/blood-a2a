@@ -1,4 +1,6 @@
 .blood/
+.blood-db/
+*.wasm
 *.exe
 *.pdb
 *.obj

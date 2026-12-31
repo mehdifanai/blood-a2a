@@ -21,7 +21,7 @@ import { createA2aEngine, validateAgentCardJson } from "./peer_node.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
-const WASM_PATH = path.join(ROOT, "docs", "blood_a2a.wasm");
+const WASM_PATH = path.resolve(process.argv[2] || path.join(ROOT, "docs", "blood_a2a.wasm"));
 const NATIVE_BIN = path.join(__dirname, process.platform === "win32" ? "a2a_server_blood.exe" : "a2a_server_blood");
 const NODE_PEER = path.join(__dirname, "peer_node.mjs");
 const PY_PEER = path.join(__dirname, "peer_py.py");
