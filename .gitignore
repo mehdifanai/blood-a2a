@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.pdb
+*.obj
+*.o
+*.lib
+*.exp
+bench/a2a_server_blood
+bench/a2a_server_blood.exe
+bench/results/tmp_*
+node_modules/
+.DS_Store
+Thumbs.db

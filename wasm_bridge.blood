@@ -1,0 +1,42 @@
+namespace blood_a2a_wasm
+
+/// Pure-Blood WASM C-ABI dispatch entrypoint for A2A JSON-RPC 2.0 NDJSON frames.
+/// `input`: UTF-8 bytes containing one or more NDJSON A2A JSON-RPC 2.0 frames.
+/// `caps_mask`: capability bitmask:
+///   - bit 0 (1): enable `PushNotifyCap` (`MockPushNotifyCap`); 0 = fail-closed `DeniedPushNotifyCap` (-32003)
+///   - bit 1 (2): disable streaming (`tasks/sendSubscribe` returns -32004)
+/// Writes reply bytes (NDJSON or SSE) into `out` and returns bytes written,
+/// or negative required length if `out` is too small.
+@export("a2a_dispatch")
+pub fn a2a_dispatch(input: [u8], caps_mask: i32, mut out: [u8]) -> i32 {
+    let mask: u32 = if caps_mask < 0 { 0u32 } else { caps_mask.to_u32() }
+    let out_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let _ = blood_a2a.dispatch_a2a_ndjson(input, mask, mut out_buf)
+    let n = out_buf.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out, out_buf.view_of())
+    }
+    n.to_i32()
+}
+
+/// Pure-Blood WASM C-ABI Agent Card (`/.well-known/agent.json`) strict validator.
+/// `input`: UTF-8 JSON bytes of an Agent Card document.
+/// Writes a JSON `CardValidationReport` into `out` and returns bytes written,
+/// or negative required length if `out` is too small.
+@export("a2a_validate_card")
+pub fn a2a_validate_card(input: [u8], mut out: [u8]) -> i32 {
+    let report = blood_a2a.validate_agent_card_json(input)
+    let out_buf = std.bytes.Bytes.with_capacity(512u64)
+    blood_a2a.encode_validation_report_json(report, mut out_buf)
+    let n = out_buf.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out, out_buf.view_of())
+    }
+    n.to_i32()
+}

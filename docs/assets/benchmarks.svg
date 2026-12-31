@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 492" width="860" height="492" role="img" aria-label="blood-a2a v0.9.0 peer benchmark comparison">
+  <title>blood-a2a v0.9.0 Peer Benchmarks</title>
+  <rect width="860" height="492" rx="10" fill="#090909" stroke="#2a2725" stroke-width="1.5"/>
+  <text x="24" y="38" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="19" font-weight="800" letter-spacing="-0.4">blood-a2a v0.9.0 — Fair Peer Benchmarks</text>
+  <text x="24" y="59" fill="#a6a29a" font-family="'Segoe UI', system-ui, sans-serif" font-size="12.5">Windows x64 · Blood v0.0.28 · Node v24.24.0 · Python 3.15.3 · Lower is faster</text>
+
+  <line x1="24" y1="74" x2="836" y2="74" stroke="#2a2725" stroke-width="1"/>
+  <text x="24" y="94" fill="#ff4157" font-family="'Cascadia Code', Consolas, monospace" font-size="12" font-weight="700">A. A2A tasks/send Direct Dispatch Latency (median per task, lower is faster)</text>
+  
+    <text x="24" y="122" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="600">Blood Native (-O3)</text>
+    <rect x="220" y="107" width="470" height="22" rx="4" fill="#1b1918"/>
+    <rect x="220" y="107" width="84" height="22" rx="4" fill="#ff4157"/>
+    <text x="314" y="122" fill="#efede7" font-family="'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="700">1.58 us/op</text>
+    <text x="24" y="160" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="600">Node.js V8 JS</text>
+    <rect x="220" y="145" width="470" height="22" rx="4" fill="#1b1918"/>
+    <rect x="220" y="145" width="119" height="22" rx="4" fill="#6cd49c"/>
+    <text x="349" y="160" fill="#efede7" font-family="'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="700">2.22 us/op</text>
+    <text x="24" y="198" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="600">Blood WASM (0 imports)</text>
+    <rect x="220" y="183" width="470" height="22" rx="4" fill="#1b1918"/>
+    <rect x="220" y="183" width="286" height="22" rx="4" fill="#f59e0b"/>
+    <text x="516" y="198" fill="#efede7" font-family="'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="700">5.36 us/op</text>
+    <text x="24" y="236" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="600">Python 3</text>
+    <rect x="220" y="221" width="470" height="22" rx="4" fill="#1b1918"/>
+    <rect x="220" y="221" width="470" height="22" rx="4" fill="#60a5fa"/>
+    <text x="700" y="236" fill="#efede7" font-family="'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="700">8.80 us/op</text>
+
+  <line x1="24" y1="272" x2="836" y2="272" stroke="#2a2725" stroke-width="1"/>
+  <text x="24" y="294" fill="#ff4157" font-family="'Cascadia Code', Consolas, monospace" font-size="12" font-weight="700">B. End-to-End Stdio NDJSON Pipeline (500 A2A tasks/send + tasks/get frames incl. startup)</text>
+  
+    <text x="24" y="322" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="600">Blood Native Binary</text>
+    <rect x="220" y="307" width="470" height="22" rx="4" fill="#1b1918"/>
+    <rect x="220" y="307" width="70" height="22" rx="4" fill="#ff4157"/>
+    <text x="300" y="322" fill="#efede7" font-family="'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="700">6.7 ms (75,188 f/s)</text>
+    <text x="24" y="360" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="600">Node.js Stdio Peer</text>
+    <rect x="220" y="345" width="470" height="22" rx="4" fill="#1b1918"/>
+    <rect x="220" y="345" width="386" height="22" rx="4" fill="#6cd49c"/>
+    <text x="616" y="360" fill="#efede7" font-family="'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="700">36.8 ms (13,580 f/s)</text>
+    <text x="24" y="398" fill="#efede7" font-family="'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="600">Python 3 Stdio Peer</text>
+    <rect x="220" y="383" width="470" height="22" rx="4" fill="#1b1918"/>
+    <rect x="220" y="383" width="470" height="22" rx="4" fill="#60a5fa"/>
+    <text x="700" y="398" fill="#efede7" font-family="'Cascadia Code', Consolas, monospace" font-size="12.5" font-weight="700">44.8 ms (11,156 f/s)</text>
+
+  <line x1="24" y1="430" x2="836" y2="430" stroke="#2a2725" stroke-width="1"/>
+  <text x="24" y="452" fill="#a6a29a" font-family="'Cascadia Code', Consolas, monospace" font-size="11.5">WASM artifact: 198.2 KiB raw · 83.4 KiB gzip · 69.2 KiB Brotli · 0 host imports</text>
+  <text x="24" y="472" fill="#a6a29a" font-family="'Cascadia Code', Consolas, monospace" font-size="11.5">Card validation (median): Blood Native 2.85 us · Node.js 2.28 us · Blood WASM 5.00 us · Python 9.98 us</text>
+</svg>

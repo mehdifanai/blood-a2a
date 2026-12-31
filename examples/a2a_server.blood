@@ -1,0 +1,24 @@
+namespace main
+
+/// Runnable A2A JSON-RPC 2.0 NDJSON server over stdin/stdout.
+///
+/// Build & run from the package root:
+///   blood build --release --opt 3 --lto full -o a2a_server examples/a2a_server.blood
+///   echo '{"jsonrpc":"2.0","id":1,"method":"agent/card"}' | ./a2a_server
+///
+/// Flags:
+///   --allow-push    Enable MockPushNotifyCap (default: fail-closed DeniedPushNotifyCap)
+pub fn main() fails { blood_a2a.A2aError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let allow_push = false
+        let i: u64 = 0u64
+        while i < args.len() {
+            if args[i] == "--allow-push" {
+                allow_push = true
+            }
+            i += 1u64
+        }
+        let _ = blood_a2a.run_stdio_a2a_server(allow_push)?
+    }
+}

@@ -1,0 +1,577 @@
+namespace blood_a2a
+
+fn dispatch_str(input: str, caps_mask: u32) -> str fails { std.Malformed } {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let raw = std.bytes.of_str(input)
+    let _ = dispatch_a2a_ndjson(raw.view_of(), caps_mask, mut buf)
+    buf.to_str()?
+}
+
+fn state_from_index(idx: u64) -> TaskState {
+    match idx % 6u64 {
+        0u64 => .Submitted
+        1u64 => .Working
+        2u64 => .InputRequired
+        3u64 => .Completed
+        4u64 => .Failed
+        _ => .Canceled
+    }
+}
+
+// ============================================================================
+// 1. Agent Card Schema & Validation Tests
+// ============================================================================
+
+test "agent card: default card passes strict validation" {
+    let card = default_agent_card()
+    let report = validate_agent_card(card)
+    assert report.valid
+    assert report.errors.is_empty()
+    assert report.skill_count == 2u64
+    assert report.agent_name == "blood-a2a-reference-agent"
+}
+
+test "agent card: JSON round-trip validates cleanly" {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    encode_agent_card_json(default_agent_card(), mut buf)
+    let report = validate_agent_card_json(buf.view_of())
+    assert report.valid
+    assert report.errors.is_empty()
+    assert report.skill_count == 2u64
+}
+
+test "agent card: minimal valid A2A v0.1.0 card passes with optional fields omitted and text mode" {
+    let minimal = std.bytes.of_str(
+        "{\"name\":\"minimal-v010\",\"url\":\"https://agents.example.org/min\",\"version\":\"0.1.0\",\"capabilities\":{\"streaming\":false,\"pushNotifications\":false},\"defaultInputModes\":[\"text\"],\"skills\":[{\"id\":\"echo\",\"name\":\"Echo\"}]}",
+    )
+    let r = validate_agent_card_json(minimal.view_of())
+    assert r.valid
+    assert r.errors.is_empty()
+    assert r.skill_count == 1u64
+}
+
+test "agent card: rejects empty name, version, and non-HTTP URL" {
+    let card = default_agent_card()
+    card.name = "   "
+    card.url = "ftp://agents.example.org/a2a"
+    card.version = ""
+    let report = validate_agent_card(card)
+    assert !report.valid
+    assert report.errors.len() == 3u64
+    assert report.errors[0u64].path == "name"
+    assert report.errors[1u64].path == "url"
+    assert report.errors[1u64].code == "INVALID_URL"
+    assert report.errors[2u64].path == "version"
+}
+
+test "agent card: rejects duplicate skill IDs with exact path" {
+    let card = default_agent_card()
+    card.skills.push(AgentSkill {
+        id: "task-echo",
+        name: "Shadow Echo",
+        description: "Duplicate ID must fail validation",
+        tags: ["dup"],
+        examples: [],
+        input_modes: [],
+        output_modes: [],
+    })
+    let report = validate_agent_card(card)
+    assert !report.valid
+    assert report.errors.len() == 1u64
+    assert report.errors[0u64].path == "skills[2].id"
+    assert report.errors[0u64].code == "DUPLICATE_SKILL_ID"
+}
+
+test "agent card: rejects invalid mode types and explicit empty auth schemes" {
+    let card = default_agent_card()
+    card.default_input_modes = ["not-a-mime"]
+    card.authentication = Option.Some(AgentAuthentication { schemes: [], credentials: Option.None })
+    let report = validate_agent_card(card)
+    assert !report.valid
+    assert report.errors.len() == 2u64
+    assert report.errors[0u64].path == "defaultInputModes[0]"
+    assert report.errors[1u64].path == "authentication.schemes"
+}
+
+test "agent card: rejects trailing non-whitespace garbage after root JSON" {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    encode_agent_card_json(default_agent_card(), mut buf)
+    buf.push_str(" trailing_garbage")
+    let report = validate_agent_card_json(buf.view_of())
+    assert !report.valid
+    assert report.errors.len() == 1u64
+    assert report.errors[0u64].code == "PARSE_ERROR"
+}
+
+test "agent card: JSON validator catches wrong types and malformed JSON" {
+    let bad_json = std.bytes.of_str("{not valid json")
+    let r1 = validate_agent_card_json(bad_json.view_of())
+    assert !r1.valid
+    assert r1.errors.len() == 1u64
+    assert r1.errors[0u64].code == "PARSE_ERROR"
+
+    let wrong_types = std.bytes.of_str(
+        "{\"name\":\"ok\",\"description\":\"ok\",\"url\":\"https://ok.example/a2a\",\"version\":\"1.0\",\"capabilities\":{\"streaming\":\"yes\",\"pushNotifications\":false,\"stateTransitionHistory\":true},\"defaultInputModes\":[\"text/plain\"],\"defaultOutputModes\":[\"text/plain\"],\"skills\":[{\"id\":\"s1\",\"name\":\"S\",\"description\":\"D\",\"tags\":[\"t\"]}],\"authentication\":{\"schemes\":[\"Bearer\"]}}",
+    )
+    let r2 = validate_agent_card_json(wrong_types.view_of())
+    assert !r2.valid
+    assert r2.errors.len() == 1u64
+    assert r2.errors[0u64].path == "capabilities.streaming"
+    assert r2.errors[0u64].code == "INVALID_TYPE"
+}
+
+// ============================================================================
+// 2. Typed A2A Task State Machine Tests
+// ============================================================================
+
+test "state machine: legal active transitions record full history" {
+    let msg = Message {
+        role: .User,
+        parts: [Part.Text { text: "start" }],
+    }
+    let task = new_task("t-sm-1", "s-1", msg, "2026-12-31T00:00:00Z")
+    assert task.status.state == .Submitted
+    assert task.transitions.is_empty()
+
+    transition_task(mut task, .Working, "2026-12-31T00:00:01Z", "claimed", Option.None)?
+    transition_task(mut task, .InputRequired, "2026-12-31T00:00:02Z", "need details", Option.None)?
+    transition_task(mut task, .Working, "2026-12-31T00:00:03Z", "resumed", Option.None)?
+    transition_task(mut task, .Completed, "2026-12-31T00:00:04Z", "done", Option.None)?
+
+    assert task.status.state == .Completed
+    assert task.transitions.len() == 4u64
+    assert task.transitions[0u64].from == .Submitted && task.transitions[0u64].to == .Working
+    assert task.transitions[3u64].from == .Working && task.transitions[3u64].to == .Completed
+    assert task.transitions[3u64].reason == "done"
+}
+
+test "state machine: terminal states reject all further transitions" {
+    let terminals: Vec<TaskState> = [.Completed, .Failed, .Canceled]
+    let all_states: Vec<TaskState> = [.Submitted, .Working, .InputRequired, .Completed, .Failed, .Canceled]
+    let checked: u64 = 0u64
+    let i: u64 = 0u64
+    while i < terminals.len() {
+        let from = terminals[i]
+        assert is_terminal_state(from)
+        let j: u64 = 0u64
+        while j < all_states.len() {
+            assert !is_valid_transition(from, all_states[j])
+            checked += 1u64
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert checked == 18u64
+}
+
+test "state machine: backward transition to submitted is rejected" {
+    let msg = Message {
+        role: .User,
+        parts: [Part.Text { text: "go" }],
+    }
+    let task = new_task("t-sm-2", "s-1", msg, "2026-12-31T00:00:00Z")
+    transition_task(mut task, .Working, "2026-12-31T00:00:01Z", "work", Option.None)?
+    let failed_as_expected = try {
+        transition_task(mut task, .Submitted, "2026-12-31T00:00:02Z", "rewind", Option.None)?
+        false
+    } catch {
+        A2aError.InvalidTransition { from_state, to_state } => from_state == "working" && to_state == "submitted"
+        e => fail e
+    }
+    assert failed_as_expected
+    assert task.status.state == .Working
+}
+
+// ============================================================================
+// 3. Ordered Parts, Artifact Builder & JSON-RPC 2.0 Wire Engine Tests
+// ============================================================================
+
+test "artifact builder preserves ordered TextPart, FilePart, and DataPart" {
+    let b = artifact_builder("report-bundle", 0u64)
+    artifact_with_description(mut b, "Multi-part A2A output")
+    artifact_add_text(mut b, "Summary text")
+    artifact_add_file(mut b, FilePartSpec {
+        name: "trace.txt",
+        mime_type: "text/plain",
+        bytes_b64: "aGVsbG8=",
+        uri: "",
+    })
+    artifact_add_data(mut b, "{\"confidence\":0.99}")
+    artifact_set_chunk(mut b, ChunkFlags { append: false, last_chunk: true })
+    let art = artifact_build(b)
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    encode_artifact_json(art, mut out)
+    let s = out.to_str()?
+    assert s.contains("\"name\":\"report-bundle\"")
+    assert s.contains("\"type\":\"text\",\"text\":\"Summary text\"")
+    assert s.contains("\"type\":\"file\",\"file\":{\"name\":\"trace.txt\",\"mimeType\":\"text/plain\",\"bytes\":\"aGVsbG8=\"}")
+    assert s.contains("\"type\":\"data\",\"data\":{\"confidence\":0.99}")
+    assert s.contains("\"lastChunk\":true")
+}
+
+test "wire: tasks/send supports u64, signed negative i64, and string Request IDs" {
+    let batch = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tasks/send\",\"params\":{\"id\":\"t-u64\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"u64 id\"}]}}}\n"
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":-9001,\"method\":\"tasks/send\",\"params\":{\"id\":\"t-i64\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"neg i64 id\"}]}}}\n")
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":\"req-str-7\",\"method\":\"tasks/send\",\"params\":{\"id\":\"t-str\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"str id\"}]}}}\n")
+    let out = dispatch_str(batch, CAP_PUSH_NOTIFY)?
+    assert out.contains("\"id\":42,\"result\":{\"id\":\"t-u64\"")
+    assert out.contains("\"id\":-9001,\"result\":{\"id\":\"t-i64\"")
+    assert out.contains("\"id\":\"req-str-7\",\"result\":{\"id\":\"t-str\"")
+}
+
+test "wire: tasks/send + tasks/get with historyLength and TaskNotFound (-32001)" {
+    let batch = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tasks/send\",\"params\":{\"id\":\"task-h1\",\"sessionId\":\"sess-9\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"hello A2A\"}]}}}\n"
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks/get\",\"params\":{\"id\":\"task-h1\",\"historyLength\":1}}\n")
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tasks/get\",\"params\":{\"id\":\"task-missing\"}}\n")
+    let out = dispatch_str(batch, 0u32)?
+    assert out.contains("\"id\":1,\"result\":{\"id\":\"task-h1\"")
+    assert out.contains("\"id\":2,\"result\":{\"id\":\"task-h1\"")
+    assert out.contains("\"state\":\"completed\"")
+    assert out.contains("\"id\":3,\"error\":{\"code\":-32001")
+}
+
+test "wire: tasks/cancel cancels working task and rejects completed task with -32002" {
+    let batch = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tasks/send\",\"params\":{\"id\":\"t-work\",\"metadata\":{\"targetState\":\"working\"},\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"long job\"}]}}}\n"
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks/cancel\",\"params\":{\"id\":\"t-work\"}}\n")
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tasks/cancel\",\"params\":{\"id\":\"t-work\"}}\n")
+    let out = dispatch_str(batch, 0u32)?
+    assert out.contains("\"id\":2,\"result\":{\"id\":\"t-work\",\"sessionId\":\"sess-default\",\"status\":{\"state\":\"canceled\"")
+    assert out.contains("\"id\":3,\"error\":{\"code\":-32002")
+}
+
+test "wire: tasks/send rejects reopening a terminal task" {
+    let batch = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tasks/send\",\"params\":{\"id\":\"t-done\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"finish now\"}]}}}\n"
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks/send\",\"params\":{\"id\":\"t-done\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"try reopen\"}]}}}\n")
+    let out = dispatch_str(batch, 0u32)?
+    assert out.contains("\"id\":1,\"result\"")
+    assert out.contains("\"id\":2,\"error\":{\"code\":-32602")
+    assert out.contains("Illegal state transition: completed -> working")
+}
+
+test "wire: tasks/sendSubscribe emits ordered SSE status and artifact frames" {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":\"sse-1\",\"method\":\"tasks/sendSubscribe\",\"params\":{\"id\":\"t-sse\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"stream me\"}]}}}\n"
+    let out = dispatch_str(req, 0u32)?
+    assert out.contains("event: status\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"sse-1\"")
+    assert out.contains("\"state\":\"submitted\"")
+    assert out.contains("\"state\":\"working\"")
+    assert out.contains("event: artifact\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"sse-1\"")
+    assert out.contains("\"state\":\"completed\"")
+    assert out.contains("\"final\":true")
+}
+
+test "wire: tasks/sendSubscribe sets final=true on synchronous input-required end-of-stream" {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":\"sse-ir\",\"method\":\"tasks/sendSubscribe\",\"params\":{\"id\":\"t-sse-ir\",\"metadata\":{\"targetState\":\"input-required\"},\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"need follow-up\"}]}}}\n"
+    let out = dispatch_str(req, 0u32)?
+    assert out.contains("\"state\":\"input-required\"")
+    assert out.contains("\"final\":true")
+}
+
+test "wire: UnsupportedOperation (-32004) when streaming disabled or tasks/resubscribe called" {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tasks/sendSubscribe\",\"params\":{\"id\":\"t-nostream\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"hi\"}]}}}\n"
+    let out_disabled = dispatch_str(req, CAP_DISABLE_STREAMING)?
+    assert out_disabled.contains("\"id\":10,\"error\":{\"code\":-32004")
+
+    let resub = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tasks/resubscribe\",\"params\":{\"id\":\"t-nostream\"}}\n"
+    let out_resub = dispatch_str(resub, 0u32)?
+    assert out_resub.contains("\"id\":11,\"error\":{\"code\":-32004")
+}
+
+test "wire: ContentTypeNotSupported (-32005) on unsupported file MIME or acceptedOutputModes" {
+    let bad_file = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tasks/send\",\"params\":{\"id\":\"t-mime1\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"file\",\"file\":{\"name\":\"clip.mp4\",\"mimeType\":\"video/mp4\",\"uri\":\"https://example.org/a.mp4\"}}]}}}\n"
+    let out1 = dispatch_str(bad_file, 0u32)?
+    assert out1.contains("\"id\":20,\"error\":{\"code\":-32005")
+
+    let bad_mode = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tasks/send\",\"params\":{\"id\":\"t-mime2\",\"acceptedOutputModes\":[\"audio/wav\"],\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"hello\"}]}}}\n"
+    let out2 = dispatch_str(bad_mode, 0u32)?
+    assert out2.contains("\"id\":21,\"error\":{\"code\":-32005")
+}
+
+test "wire: JSON-RPC parse (-32700), invalid request (-32600), unknown method (-32601), notification silent" {
+    let batch = "{broken json\n"
+    batch.push("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"agent/card\"}\n")
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks/unknown\"}\n")
+    batch.push("{\"jsonrpc\":\"2.0\",\"method\":\"agent/card\"}\n")
+    let out = dispatch_str(batch, 0u32)?
+    assert out.contains("\"code\":-32700")
+    assert out.contains("\"id\":1,\"error\":{\"code\":-32600")
+    assert out.contains("\"id\":2,\"error\":{\"code\":-32601")
+    assert !out.contains("blood-a2a-reference-agent")
+}
+
+test "wire: rejects trailing garbage with -32700 and invalid id types with -32600" {
+    let batch = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"agent/card\"} trailing\n"
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"agent/card\"}\n")
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"agent/card\"}\n")
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"agent/card\"}\n")
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"agent/card\"}\n")
+    let out = dispatch_str(batch, 0u32)?
+    let lines = out.trim().split("\n")
+    assert lines.len() == 5u64
+    assert lines[0u64].contains("\"code\":-32700")
+    assert lines[1u64].contains("\"id\":null,\"error\":{\"code\":-32600")
+    assert lines[2u64].contains("\"id\":null,\"error\":{\"code\":-32600")
+    assert lines[3u64].contains("\"id\":null,\"error\":{\"code\":-32600")
+    assert lines[4u64].contains("\"id\":null,\"error\":{\"code\":-32600")
+}
+
+test "wire: agent/card reflects active capability layers (pushNotifications and streaming)" {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":\"card-1\",\"method\":\"agent/card\"}\n"
+    let out_denied = dispatch_str(req, 0u32)?
+    assert out_denied.contains("\"id\":\"card-1\",\"result\"")
+    assert out_denied.contains("\"name\":\"blood-a2a-reference-agent\"")
+    assert out_denied.contains("\"streaming\":true")
+    assert out_denied.contains("\"pushNotifications\":false")
+
+    let out_push = dispatch_str(req, CAP_PUSH_NOTIFY)?
+    assert out_push.contains("\"streaming\":true")
+    assert out_push.contains("\"pushNotifications\":true")
+
+    let out_nostream = dispatch_str(req, CAP_DISABLE_STREAMING)?
+    assert out_nostream.contains("\"streaming\":false")
+    assert out_nostream.contains("\"pushNotifications\":false")
+}
+
+test "wire: multi-part FilePart + DataPart round-trips through tasks/send" {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tasks/send\",\"params\":{\"id\":\"t-multi\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"analyze payload\"},{\"type\":\"file\",\"file\":{\"name\":\"doc.pdf\",\"mimeType\":\"application/pdf\",\"uri\":\"https://example.org/doc.pdf\"}},{\"type\":\"data\",\"data\":{\"rows\":42,\"verified\":true}}]}}}\n"
+    let out = dispatch_str(req, 0u32)?
+    assert out.contains("\"id\":77,\"result\"")
+    assert out.contains("\"mimeType\":\"application/pdf\"")
+    assert out.contains("\"rows\":42")
+}
+
+// ============================================================================
+// 4. Compile-Time Algebraic-Effect Capability Boundary Tests
+// ============================================================================
+
+test "capabilities: DeniedPushNotifyCap fails closed with -32003, MockPushNotifyCap succeeds" {
+    let batch = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tasks/send\",\"params\":{\"id\":\"t-push\",\"metadata\":{\"targetState\":\"working\"},\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"watch me\"}]}}}\n"
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks/pushNotification/set\",\"params\":{\"id\":\"t-push\",\"pushNotificationConfig\":{\"url\":\"https://hooks.example.org/a2a\",\"token\":\"tok-123\",\"authentication\":{\"schemes\":[\"Bearer\"]}}}}\n")
+    batch.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tasks/pushNotification/get\",\"params\":{\"id\":\"t-push\"}}\n")
+
+    // Fail-closed (caps_mask = 0 -> DeniedPushNotifyCap)
+    let out_denied = dispatch_str(batch, 0u32)?
+    assert out_denied.contains("\"id\":2,\"error\":{\"code\":-32003")
+    assert out_denied.contains("\"id\":3,\"error\":{\"code\":-32003")
+
+    // Granted (caps_mask = CAP_PUSH_NOTIFY -> MockPushNotifyCap)
+    let out_ok = dispatch_str(batch, CAP_PUSH_NOTIFY)?
+    assert out_ok.contains("\"id\":2,\"result\":{\"id\":\"t-push\",\"pushNotificationConfig\":{\"url\":\"https://hooks.example.org/a2a\",\"token\":\"tok-123\"")
+    assert out_ok.contains("\"id\":3,\"result\":{\"id\":\"t-push\",\"pushNotificationConfig\":{\"url\":\"https://hooks.example.org/a2a\",\"token\":\"tok-123\"")
+}
+
+test "capabilities: inspect_task_readonly compiles with ONLY TaskStoreCap (no PushNotifyCap)" {
+    let summary = provide { InMemoryTaskStoreCap } {
+        let msg = Message {
+            role: .User,
+            parts: [Part.Text { text: "readonly check" }],
+        }
+        let t = new_task("t-ro-1", "sess-ro", msg, "2026-12-31T00:00:00Z")
+        transition_task(mut t, .Working, "2026-12-31T00:00:01Z", "running", Option.None)?
+        TaskStoreCap.put_task(move t)
+        assert TaskStoreCap.task_count() == 1u64
+        inspect_task_readonly("t-ro-1")?
+    }
+    assert summary.id == "t-ro-1"
+    assert summary.state == .Working
+    assert summary.history_count == 1u64
+    assert summary.transition_count == 1u64
+}
+
+layer MockAgentTransport: AgentTransport {
+    fn send_frame(frame: str) fails { A2aError } {
+        if frame.is_empty() {
+            fail .InvalidFrame { detail: "empty frame" }
+        }
+    }
+    fn recv_frame() -> str fails { A2aError } {
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"agent/card\"}"
+    }
+}
+
+test "capabilities: AgentTransport service wires cleanly with custom mock layer" {
+    let recv = provide { MockAgentTransport } {
+        let frame = AgentTransport.recv_frame()?
+        AgentTransport.send_frame(frame)?
+        frame
+    }
+    assert recv.contains("\"method\":\"agent/card\"")
+}
+
+test "capabilities: StdioAgentTransport buffers pipelined frames without dropping unread lines" {
+    provide { std.sys.Stdio.Capture, StdioAgentTransport } {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"agent/card\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks/get\",\"params\":{\"id\":\"t1\"}}\n")
+        let f1 = AgentTransport.recv_frame()?
+        let f2 = AgentTransport.recv_frame()?
+        assert f1 == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"agent/card\"}"
+        assert f2 == "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks/get\",\"params\":{\"id\":\"t1\"}}"
+        let closed = try {
+            let _ = AgentTransport.recv_frame()?
+            false
+        } catch {
+            A2aError.TransportClosed => true
+            e => fail e
+        }
+        assert closed
+    }
+}
+
+test "wasm bridge: a2a_dispatch and a2a_validate_card handle buffer sizing and replies" {
+    let req = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"agent/card\"}\n")
+    let tiny = Vec.filled<u8>(8u64, 0u8)
+    let neg = blood_a2a_wasm.a2a_dispatch(req.view_of(), 0, mut tiny.items.slice_mut(0u64, 8u64))
+    assert neg < 0
+
+    let big = Vec.filled<u8>(4096u64, 0u8)
+    let n = blood_a2a_wasm.a2a_dispatch(req.view_of(), 0, mut big.items.slice_mut(0u64, 4096u64))
+    assert n > 0
+    let reply = std.text.from_utf8_slice(big.view_of()[0u64..n.to_u64()])?
+    assert reply.contains("\"id\":5") && reply.contains("blood-a2a-reference-agent")
+
+    let card_buf = std.bytes.Bytes.with_capacity(1024u64)
+    encode_agent_card_json(default_agent_card(), mut card_buf)
+    let v_out = Vec.filled<u8>(1024u64, 0u8)
+    let vn = blood_a2a_wasm.a2a_validate_card(card_buf.view_of(), mut v_out.items.slice_mut(0u64, 1024u64))
+    assert vn > 0
+    let vreply = std.text.from_utf8_slice(v_out.view_of()[0u64..vn.to_u64()])?
+    assert vreply.contains("\"valid\":true")
+}
+
+// ============================================================================
+// 5. Formal pkg/verify Property Tests
+// ============================================================================
+
+test "verify property: terminal task states never transition back to non-terminal states" {
+    verify.property(seed: 20260901u64, trials: 300u64) { mut t =>
+        let steps = t.uint_span(2u64, 16u64)
+        let msg = Message {
+            role: .User,
+            parts: [Part.Text { text: "prop" }],
+        }
+        let task = new_task("t-prop", "s-prop", msg, "2026-12-31T00:00:00Z")
+        let reached_terminal = false
+        let terminal_state = TaskState.Submitted
+        let ok = true
+        let i: u64 = 0u64
+        while i < steps {
+            let next_st = state_from_index(t.pick(6u64))
+            let before = task.status.state
+            let res = try {
+                transition_task(mut task, next_st, "2026-12-31T00:00:01Z", "step", Option.None)?
+                true
+            } catch {
+                A2aError.InvalidTransition { .. } => false
+                e => fail e
+            }
+            if reached_terminal {
+                // Once terminal, every transition attempt MUST fail and state MUST stay locked
+                if res || task.status.state != terminal_state {
+                    ok = false
+                    break
+                }
+            } else {
+                if res && is_terminal_state(task.status.state) {
+                    reached_terminal = true
+                    terminal_state = task.status.state
+                }
+                if !res && task.status.state != before {
+                    ok = false
+                    break
+                }
+            }
+            i += 1u64
+        }
+        ok
+    }
+}
+
+test "verify property: Agent Card validator always rejects empty names, duplicate skill IDs, and non-HTTP URLs" {
+    verify.property(seed: 20260902u64, trials: 250u64) { mut t =>
+        let defect = t.pick(3u64)
+        let card = default_agent_card()
+        if defect == 0u64 {
+            // Empty or whitespace-only name
+            let spaces = t.uint_span(0u64, 5u64)
+            let s = ""
+            let k: u64 = 0u64
+            while k < spaces {
+                s.push(" ")
+                k += 1u64
+            }
+            card.name = s
+            let r = validate_agent_card(card)
+            !r.valid && !r.errors.is_empty() && r.errors[0u64].path == "name"
+        } else if defect == 1u64 {
+            // Duplicate skill ID with arbitrary non-empty token
+            let raw_id = t.ascii(12u64)
+            let dup_id = "sk_${raw_id.trim()}"
+            card.skills[0u64].id = dup_id.clone()
+            card.skills[1u64].id = dup_id
+            let r = validate_agent_card(card)
+            !r.valid && !r.errors.is_empty()
+        } else {
+            // Non-HTTP(S) URL schemes
+            let scheme_idx = t.pick(4u64)
+            let prefix = match scheme_idx {
+                0u64 => "ftp://"
+                1u64 => "ws://"
+                2u64 => "javascript:"
+                _ => "file:///"
+            }
+            let tail = t.ascii(10u64)
+            card.url = "${prefix}example.org/$tail"
+            let r = validate_agent_card(card)
+            !r.valid && !r.errors.is_empty() && r.errors[0u64].code == "INVALID_URL"
+        }
+    }
+}
+
+test "verify property: JSON-RPC encode/decode round-trips arbitrary i64/str IDs and escaped strings losslessly" {
+    verify.property(seed: 20260903u64, trials: 300u64) { mut t =>
+        let use_str_id = t.pick(2u64) == 0u64
+        let raw_i64 = t.draw<i64>()
+        let raw_str_id = "id-${t.ascii(16u64)}"
+        let payload_text = t.ascii(32u64)
+        // Inject JSON-tricky characters deterministically into payload
+        let tricky = match t.pick(4u64) {
+            0u64 => "quote:\" backslash:\\ $payload_text"
+            1u64 => "line1\nline2\t$payload_text"
+            2u64 => "braces:{\"k\":\"v\"} $payload_text"
+            _ => payload_text
+        }
+
+        let req = std.bytes.Bytes.with_capacity(256u64)
+        req.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        if use_str_id {
+            std.json.push_str(mut req, raw_str_id)
+        } else {
+            req.push_i64(raw_i64)
+        }
+        req.push_str(",\"method\":\"tasks/send\",\"params\":{\"id\":\"t-rt\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":")
+        std.json.push_str(mut req, tricky)
+        req.push_str("}]}}}\n")
+
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        let _ = dispatch_a2a_ndjson(req.view_of(), 0u32, mut out)
+
+        // Decode response via std.json.Cursor and verify exact ID and lossless echoed text
+        let c = std.json.Cursor.new(out.view_of())
+        let id_ok = try {
+            let idc = c.field("id")?
+            if use_str_id {
+                idc.as_str()? == raw_str_id
+            } else {
+                idc.as_i64()? == raw_i64
+            }
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        let text_ok = try {
+            let hist_msg = c.field("result")?.field("history")?.index(0u64)?.field("parts")?.index(0u64)?.field("text")?.as_str()?
+            hist_msg == tricky
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        id_ok && text_ok
+    }
+}

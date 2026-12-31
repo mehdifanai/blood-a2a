@@ -1,0 +1,2611 @@
+namespace blood_a2a
+
+pub const A2A_PROTOCOL_VERSION: str = "0.1.0"
+pub const SDK_VERSION: str = "0.9.0"
+pub const CAP_PUSH_NOTIFY: u32 = 1u32
+pub const CAP_DISABLE_STREAMING: u32 = 2u32
+
+const STDIO_BUF_CAP: u64 = 65536u64
+const STDIO_OUT_CAP: u64 = 131072u64
+const STDIO_FLUSH_HIGH_WATER: u64 = 122880u64
+const MAX_FRAME_BYTES: u64 = 1048576u64
+
+// ============================================================================
+// Error Codes & Domain Errors
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum RpcErrorCode {
+    ParseError,
+    InvalidRequest,
+    MethodNotFound,
+    InvalidParams,
+    InternalError,
+    TaskNotFound,
+    TaskNotCancelable,
+    PushNotificationNotSupported,
+    UnsupportedOperation,
+    ContentTypeNotSupported,
+}
+
+pub fn error_code_value(code: RpcErrorCode) -> i64 {
+    match code {
+        .ParseError => -32700i64
+        .InvalidRequest => -32600i64
+        .MethodNotFound => -32601i64
+        .InvalidParams => -32602i64
+        .InternalError => -32603i64
+        .TaskNotFound => -32001i64
+        .TaskNotCancelable => -32002i64
+        .PushNotificationNotSupported => -32003i64
+        .UnsupportedOperation => -32004i64
+        .ContentTypeNotSupported => -32005i64
+    }
+}
+
+pub fn error_code_default_message(code: RpcErrorCode) -> str {
+    match code {
+        .ParseError => "Parse error"
+        .InvalidRequest => "Invalid Request"
+        .MethodNotFound => "Method not found"
+        .InvalidParams => "Invalid params"
+        .InternalError => "Internal error"
+        .TaskNotFound => "Task not found"
+        .TaskNotCancelable => "Task cannot be canceled"
+        .PushNotificationNotSupported => "Push Notification is not supported"
+        .UnsupportedOperation => "This operation is not supported"
+        .ContentTypeNotSupported => "Incompatible content types"
+    }
+}
+
+@derive(Eq, Show)
+pub enum A2aError {
+    InvalidFrame { detail: str },
+    BadJson { detail: str },
+    TaskNotFound { task_id: str },
+    TaskNotCancelable { task_id: str, state: str },
+    InvalidTransition { from_state: str, to_state: str },
+    PushNotificationNotSupported { detail: str },
+    UnsupportedOperation { method: str },
+    ContentTypeNotSupported { mime_type: str },
+    InvalidParams { detail: str },
+    CapabilityDenied { capability: str, operation: str },
+    TransportClosed,
+}
+
+// ============================================================================
+// JSON-RPC 2.0 Request ID
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum RequestId {
+    U64 { value: u64 },
+    I64 { value: i64 },
+    Str { value: str },
+    Null,
+}
+
+pub fn push_request_id(mut out: std.bytes.Bytes, id: RequestId) {
+    match id {
+        .U64 { value } => out.push_u64(value)
+        .I64 { value } => out.push_i64(value)
+        .Str { value } => std.json.push_str(mut out, value)
+        .Null => out.push_str("null")
+    }
+}
+
+fn parse_request_id_cursor(c: std.json.Cursor) -> RequestId fails { A2aError } {
+    let k = try { c.kind()? } catch {
+        e => fail .InvalidFrame { detail: "invalid id token: $e" }
+    }
+    match k {
+        .Str => {
+            let s = try { c.as_str()? } catch {
+                e => fail .InvalidFrame { detail: "invalid string id: $e" }
+            }
+            RequestId.Str { value: s }
+        }
+        .Number => {
+            let raw_bytes = try { c.raw()? } catch {
+                e => fail .InvalidFrame { detail: "invalid numeric id: $e" }
+            }
+            let raw_str = try { std.text.from_utf8_slice(raw_bytes)? } catch {
+                _ => fail .InvalidFrame { detail: "non-UTF8 numeric id" }
+            }
+            if raw_str.contains(".") || raw_str.contains("e") || raw_str.contains("E") {
+                fail .InvalidFrame { detail: "JSON-RPC id must be an integer, string, or null" }
+            }
+            if raw_str.starts_with("-") {
+                let iv = try { std.num.parse_i64(raw_str)? } catch {
+                    _ => fail .InvalidFrame { detail: "signed integer id out of i64 range" }
+                }
+                RequestId.I64 { value: iv }
+            } else {
+                let uv = try { std.num.parse_u64(raw_str)? } catch {
+                    _ => fail .InvalidFrame { detail: "unsigned integer id out of u64 range" }
+                }
+                RequestId.U64 { value: uv }
+            }
+        }
+        .Null => RequestId.Null
+        _ => fail .InvalidFrame { detail: "JSON-RPC id must be a string, integer, or null" }
+    }
+}
+
+/// Validates that `bytes` contains exactly one syntactically valid JSON value
+/// with zero trailing non-whitespace bytes.
+fn has_valid_single_json_root(bytes: [u8]) -> bool {
+    let cur = std.json.Cursor.new(bytes)
+    let ok = try {
+        cur.skip_value()?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok {
+        return false
+    }
+    let pos = cur.offset()
+    let len = bytes.len()
+    while pos < len {
+        let b = bytes[pos]
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            return false
+        }
+        pos += 1u64
+    }
+    true
+}
+
+// ============================================================================
+// Agent Card (/.well-known/agent.json) Schema & Strict Validator
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct AgentCapabilities {
+    pub streaming: bool,
+    pub push_notifications: bool,
+    pub state_transition_history: bool,
+}
+
+@derive(Eq, Show)
+pub struct AgentAuthentication {
+    pub schemes: Vec<str>,
+    pub credentials: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct AgentSkill {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub tags: Vec<str>,
+    pub examples: Vec<str>,
+    pub input_modes: Vec<str>,
+    pub output_modes: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct AgentCard {
+    pub name: str,
+    pub description: str,
+    pub url: str,
+    pub version: str,
+    pub capabilities: AgentCapabilities,
+    pub default_input_modes: Vec<str>,
+    pub default_output_modes: Vec<str>,
+    pub skills: Vec<AgentSkill>,
+    pub authentication: Option<AgentAuthentication>,
+}
+
+@derive(Eq, Show)
+pub struct CardValidationError {
+    pub path: str,
+    pub code: str,
+    pub message: str,
+}
+
+@derive(Eq, Show)
+pub struct CardValidationReport {
+    pub valid: bool,
+    pub agent_name: str,
+    pub skill_count: u64,
+    pub errors: Vec<CardValidationError>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SandboxCaps {
+    pub push_notifications: bool,
+    pub streaming: bool,
+}
+
+pub fn default_agent_card_with_caps(caps: SandboxCaps) -> AgentCard {
+    AgentCard {
+        name: "blood-a2a-reference-agent",
+        description: "Pure-Blood v0.0.28 Agent2Agent (A2A v0.1.0) protocol runtime with compile-time effect capabilities.",
+        url: "https://agents.example.org/a2a",
+        version: SDK_VERSION,
+        capabilities: AgentCapabilities {
+            streaming: caps.streaming,
+            push_notifications: caps.push_notifications,
+            state_transition_history: true,
+        },
+        default_input_modes: ["text", "text/plain", "application/json"],
+        default_output_modes: ["text", "text/plain", "application/json"],
+        skills: [
+            AgentSkill {
+                id: "task-echo",
+                name: "Task Echo & Artifact Builder",
+                description: "Executes A2A tasks across typed state transitions and returns ordered Part artifacts.",
+                tags: ["a2a", "protocol", "blood"],
+                examples: ["Summarize the latest task state transition log"],
+                input_modes: ["text", "text/plain", "application/json"],
+                output_modes: ["text", "text/plain", "application/json"],
+            },
+            AgentSkill {
+                id: "card-audit",
+                name: "Agent Card Validator",
+                description: "Validates /.well-known/agent.json capability cards with path-level error diagnostics.",
+                tags: ["validation", "schema", "discovery"],
+                examples: ["Validate partner agent card before delegation"],
+                input_modes: ["application/json"],
+                output_modes: ["application/json"],
+            },
+        ],
+        authentication: Option.Some(AgentAuthentication {
+            schemes: ["Bearer", "ApiKey"],
+            credentials: Option.None,
+        }),
+    }
+}
+
+pub fn default_agent_card() -> AgentCard {
+    default_agent_card_with_caps(SandboxCaps {
+        push_notifications: true,
+        streaming: true,
+    })
+}
+
+pub fn is_valid_http_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || trimmed.len() != url.len() {
+        return false
+    }
+    let rest = if trimmed.starts_with("https://") {
+        trimmed[8..trimmed.len()]
+    } else if trimmed.starts_with("http://") {
+        trimmed[7..trimmed.len()]
+    } else {
+        return false
+    }
+    if rest.is_empty() {
+        return false
+    }
+    // Reject whitespace or control characters anywhere in URL
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    // Host prefix before first '/' or '?' or '#' must be non-empty and not start with '.' or ':'
+    let host_end: u64 = 0u64
+    while host_end < rest.len() {
+        let b = rest.byte(host_end)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        host_end += 1u64
+    }
+    if host_end == 0u64 {
+        return false
+    }
+    let first = rest.byte(0u64)
+    if first == '.' || first == ':' {
+        return false
+    }
+    true
+}
+
+pub fn is_valid_mime_type(mime: str) -> bool {
+    let trimmed = mime.trim()
+    if trimmed.is_empty() || trimmed.len() != mime.len() {
+        return false
+    }
+    let slash_pos = try { trimmed.find("/")? } catch { std.NotFound { .. } => return false }
+    if slash_pos == 0u64 || slash_pos + 1u64 >= trimmed.len() {
+        return false
+    }
+    let tail = trimmed[(slash_pos + 1u64)..trimmed.len()]
+    if tail.contains("/") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Accepts A2A v0.1.0 short mode tokens (`"text"`, `"file"`, `"data"`) as well as
+/// standard RFC 6838 MIME types (`type/subtype`).
+pub fn is_valid_card_mode(mode: str) -> bool {
+    let trimmed = mode.trim()
+    if trimmed.is_empty() || trimmed.len() != mode.len() {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower == "text" || lower == "file" || lower == "data" {
+        return true
+    }
+    is_valid_mime_type(mode)
+}
+
+pub fn is_supported_content_type(mime: str) -> bool {
+    let lower = std.text.ascii_lower_str(mime)
+    if lower == "text" || lower == "data" {
+        return true
+    }
+    if !is_valid_mime_type(mime) {
+        return false
+    }
+    lower.starts_with("text/")
+        || lower == "application/json"
+        || lower == "application/pdf"
+        || lower == "application/octet-stream"
+        || lower == "image/png"
+        || lower == "image/jpeg"
+}
+
+fn push_card_error(mut errors: Vec<CardValidationError>, path: str, code: str, message: str) {
+    errors.push(CardValidationError {
+        path: path.clone(),
+        code: code.clone(),
+        message: message.clone(),
+    })
+}
+
+pub fn validate_agent_card(card: AgentCard) -> CardValidationReport {
+    let errors: Vec<CardValidationError> = []
+
+    if card.name.trim().is_empty() {
+        push_card_error(mut errors, "name", "REQUIRED_FIELD", "Agent name must be a non-empty string")
+    }
+    if !is_valid_http_url(card.url) {
+        push_card_error(mut errors, "url", "INVALID_URL", "Agent URL must use http:// or https:// with a valid host")
+    }
+    if card.version.trim().is_empty() {
+        push_card_error(mut errors, "version", "REQUIRED_FIELD", "Agent version must be a non-empty string")
+    }
+
+    // Optional in A2A v0.1.0: validate entries whenever supplied
+    let in_i: u64 = 0u64
+    while in_i < card.default_input_modes.len() {
+        if !is_valid_card_mode(card.default_input_modes[in_i]) {
+            push_card_error(mut errors, "defaultInputModes[$in_i]", "INVALID_MIME", "Invalid mode or MIME type in defaultInputModes")
+        }
+        in_i += 1u64
+    }
+
+    let out_i: u64 = 0u64
+    while out_i < card.default_output_modes.len() {
+        if !is_valid_card_mode(card.default_output_modes[out_i]) {
+            push_card_error(mut errors, "defaultOutputModes[$out_i]", "INVALID_MIME", "Invalid mode or MIME type in defaultOutputModes")
+        }
+        out_i += 1u64
+    }
+
+    if card.skills.is_empty() {
+        push_card_error(mut errors, "skills", "EMPTY_ARRAY", "Agent card must declare at least one skill")
+    } else {
+        let seen_ids: Set<str> = Set.new()
+        let i: u64 = 0u64
+        while i < card.skills.len() {
+            let sk = card.skills[i]
+            let sid = sk.id.trim()
+            if sid.is_empty() {
+                push_card_error(mut errors, "skills[$i].id", "REQUIRED_FIELD", "Skill id must be a non-empty string")
+            } else {
+                let inserted = seen_ids.insert(sid.clone())
+                if !inserted {
+                    push_card_error(mut errors, "skills[$i].id", "DUPLICATE_SKILL_ID", "Duplicate skill id '$sid'")
+                }
+            }
+            if sk.name.trim().is_empty() {
+                push_card_error(mut errors, "skills[$i].name", "REQUIRED_FIELD", "Skill name must be a non-empty string")
+            }
+            // Optional in A2A v0.1.0: validate non-empty tag strings if tags are provided
+            let t: u64 = 0u64
+            while t < sk.tags.len() {
+                if sk.tags[t].trim().is_empty() {
+                    push_card_error(mut errors, "skills[$i].tags[$t]", "REQUIRED_FIELD", "Skill tag must not be empty")
+                }
+                t += 1u64
+            }
+            i += 1u64
+        }
+    }
+
+    // Optional in A2A v0.1.0: if authentication object is present, schemes must be non-empty
+    match card.authentication {
+        .None => {}
+        .Some(auth) => {
+            if auth.schemes.is_empty() {
+                push_card_error(mut errors, "authentication.schemes", "EMPTY_ARRAY", "authentication.schemes must contain at least one scheme")
+            } else {
+                let i: u64 = 0u64
+                while i < auth.schemes.len() {
+                    if auth.schemes[i].trim().is_empty() {
+                        push_card_error(mut errors, "authentication.schemes[$i]", "REQUIRED_FIELD", "Authentication scheme must be non-empty")
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+
+    CardValidationReport {
+        valid: errors.is_empty(),
+        agent_name: card.name.clone(),
+        skill_count: card.skills.len(),
+        errors,
+    }
+}
+
+fn read_str_array_cursor(
+    arr_cur: std.json.Cursor,
+    path_prefix: str,
+    mut errors: Vec<CardValidationError>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let k = try { arr_cur.kind()? } catch {
+        std.json.Bad { .. } => {
+            push_card_error(mut errors, path_prefix, "INVALID_TYPE", "'$path_prefix' must be a JSON array")
+            return out
+        }
+    }
+    if k != std.json.Kind.Array {
+        push_card_error(mut errors, path_prefix, "INVALID_TYPE", "'$path_prefix' must be a JSON array")
+        return out
+    }
+    let c = arr_cur
+    let idx: u64 = 0u64
+    loop {
+        let next = try { c.next_elem()? } catch {
+            e => {
+                push_card_error(mut errors, "$path_prefix[$idx]", "BAD_JSON", "Invalid element in $path_prefix: $e")
+                break
+            }
+        }
+        match next {
+            .None => break
+            .Some(el) => {
+                let s = try { el.as_str()? } catch {
+                    std.json.Bad { .. } => {
+                        push_card_error(mut errors, "$path_prefix[$idx]", "INVALID_TYPE", "Expected string at $path_prefix[$idx]")
+                        idx += 1u64
+                        continue
+                    }
+                }
+                out.push(s)
+                idx += 1u64
+            }
+        }
+    }
+    out
+}
+
+fn read_str_cursor(
+    fc: std.json.Cursor,
+    path: str,
+    mut errors: Vec<CardValidationError>,
+) -> str {
+    try { fc.as_str()? } catch {
+        std.json.Bad { .. } => {
+            push_card_error(mut errors, path, "INVALID_TYPE", "Field '$path' must be a string")
+            ""
+        }
+    }
+}
+
+fn read_opt_str_array(obj: std.json.Cursor, field_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let opt = try { obj.get_field(field_name)? } catch { std.json.Bad { .. } => return out }
+    match opt {
+        .None => out
+        .Some(arr_cur) => {
+            let k = try { arr_cur.kind()? } catch { std.json.Bad { .. } => return out }
+            if k != std.json.Kind.Array {
+                return out
+            }
+            let c = arr_cur
+            loop {
+                let next = try { c.next_elem()? } catch { std.json.Bad { .. } => break }
+                match next {
+                    .None => break
+                    .Some(el) => {
+                        let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+                        out.push(s)
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+@inline
+fn bytes_eq_str(b: [u8], s: str) -> bool {
+    let n = s.len()
+    if b.len() != n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] != s.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn validate_agent_card_json(json_bytes: [u8]) -> CardValidationReport {
+    let parse_errors: Vec<CardValidationError> = []
+    if !has_valid_single_json_root(json_bytes) {
+        push_card_error(mut parse_errors, "$", "PARSE_ERROR", "Malformed Agent Card JSON or trailing non-whitespace bytes")
+        return CardValidationReport {
+            valid: false,
+            agent_name: "",
+            skill_count: 0u64,
+            errors: parse_errors,
+        }
+    }
+    let root = std.json.Cursor.new(json_bytes)
+    let rk = try { root.kind()? } catch {
+        e => {
+            push_card_error(mut parse_errors, "$", "PARSE_ERROR", "Invalid JSON: $e")
+            return CardValidationReport {
+                valid: false,
+                agent_name: "",
+                skill_count: 0u64,
+                errors: parse_errors,
+            }
+        }
+    }
+    if rk != std.json.Kind.Object {
+        push_card_error(mut parse_errors, "$", "INVALID_TYPE", "Agent Card root must be a JSON object")
+        return CardValidationReport {
+            valid: false,
+            agent_name: "",
+            skill_count: 0u64,
+            errors: parse_errors,
+        }
+    }
+
+    let name = ""
+    let has_name = false
+    let description = ""
+    let url = ""
+    let has_url = false
+    let version = ""
+    let has_ver = false
+    let streaming = false
+    let push_notifications = false
+    let state_transition_history = false
+    let has_caps = false
+    let default_input_modes: Vec<str> = []
+    let default_output_modes: Vec<str> = []
+    let skills: Vec<AgentSkill> = []
+    let has_skills = false
+    let auth_opt: Option<AgentAuthentication> = Option.None
+
+    // Single-pass top-level field scan via Cursor.next_field (zero redundant rescans)
+    let iter = root
+    loop {
+        let next_f = try { iter.next_field()? } catch {
+            e => {
+                push_card_error(mut parse_errors, "$", "PARSE_ERROR", "Malformed Agent Card JSON: $e")
+                return CardValidationReport {
+                    valid: false,
+                    agent_name: "",
+                    skill_count: 0u64,
+                    errors: parse_errors,
+                }
+            }
+        }
+        match next_f {
+            .None => break
+            .Some(f) => {
+                let k = f.key_raw
+                let v = f.value
+                if bytes_eq_str(k, "name") {
+                    has_name = true
+                    name = read_str_cursor(v, "name", mut parse_errors)
+                } else if bytes_eq_str(k, "description") {
+                    let dk = try { v.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                    if dk != std.json.Kind.Null {
+                        description = read_str_cursor(v, "description", mut parse_errors)
+                    }
+                } else if bytes_eq_str(k, "url") {
+                    has_url = true
+                    url = read_str_cursor(v, "url", mut parse_errors)
+                } else if bytes_eq_str(k, "version") {
+                    has_ver = true
+                    version = read_str_cursor(v, "version", mut parse_errors)
+                } else if bytes_eq_str(k, "capabilities") {
+                    has_caps = true
+                    let ck = try { v.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                    if ck != std.json.Kind.Object {
+                        push_card_error(mut parse_errors, "capabilities", "INVALID_TYPE", "'capabilities' must be a JSON object")
+                    } else {
+                        let ci = v
+                        loop {
+                            let cf = try { ci.next_field()? } catch {
+                                e => {
+                                    push_card_error(mut parse_errors, "capabilities", "BAD_JSON", "Malformed capabilities: $e")
+                                    break
+                                }
+                            }
+                            match cf {
+                                .None => break
+                                .Some(sub) => {
+                                    if bytes_eq_str(sub.key_raw, "streaming") {
+                                        streaming = try { sub.value.as_bool()? } catch {
+                                            std.json.Bad { .. } => {
+                                                push_card_error(mut parse_errors, "capabilities.streaming", "INVALID_TYPE", "capabilities.streaming must be a boolean")
+                                                false
+                                            }
+                                        }
+                                    } else if bytes_eq_str(sub.key_raw, "pushNotifications") {
+                                        push_notifications = try { sub.value.as_bool()? } catch {
+                                            std.json.Bad { .. } => {
+                                                push_card_error(mut parse_errors, "capabilities.pushNotifications", "INVALID_TYPE", "capabilities.pushNotifications must be a boolean")
+                                                false
+                                            }
+                                        }
+                                    } else if bytes_eq_str(sub.key_raw, "stateTransitionHistory") {
+                                        state_transition_history = try { sub.value.as_bool()? } catch {
+                                            std.json.Bad { .. } => {
+                                                push_card_error(mut parse_errors, "capabilities.stateTransitionHistory", "INVALID_TYPE", "capabilities.stateTransitionHistory must be a boolean")
+                                                false
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if bytes_eq_str(k, "defaultInputModes") {
+                    default_input_modes = read_str_array_cursor(v, "defaultInputModes", mut parse_errors)
+                } else if bytes_eq_str(k, "defaultOutputModes") {
+                    default_output_modes = read_str_array_cursor(v, "defaultOutputModes", mut parse_errors)
+                } else if bytes_eq_str(k, "skills") {
+                    has_skills = true
+                    let sk_kind = try { v.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                    if sk_kind != std.json.Kind.Array {
+                        push_card_error(mut parse_errors, "skills", "INVALID_TYPE", "'skills' must be a JSON array")
+                    } else {
+                        let si = v
+                        let idx: u64 = 0u64
+                        loop {
+                            let next_el = try { si.next_elem()? } catch {
+                                e => {
+                                    push_card_error(mut parse_errors, "skills[$idx]", "BAD_JSON", "Malformed skill entry: $e")
+                                    break
+                                }
+                            }
+                            match next_el {
+                                .None => break
+                                .Some(el) => {
+                                    let ek = try { el.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                                    if ek != std.json.Kind.Object {
+                                        push_card_error(mut parse_errors, "skills[$idx]", "INVALID_TYPE", "skills[$idx] must be a JSON object")
+                                        idx += 1u64
+                                        continue
+                                    }
+                                    let sid = ""
+                                    let sname = ""
+                                    let sdesc = ""
+                                    let stags: Vec<str> = []
+                                    let sexamples: Vec<str> = []
+                                    let sin: Vec<str> = []
+                                    let sout: Vec<str> = []
+                                    let has_sid = false
+                                    let has_sname = false
+                                    let ski = el
+                                    loop {
+                                        let skf = try { ski.next_field()? } catch {
+                                            e => {
+                                                push_card_error(mut parse_errors, "skills[$idx]", "BAD_JSON", "Malformed skill field: $e")
+                                                break
+                                            }
+                                        }
+                                        match skf {
+                                            .None => break
+                                            .Some(sf) => {
+                                                if bytes_eq_str(sf.key_raw, "id") {
+                                                    has_sid = true
+                                                    sid = read_str_cursor(sf.value, "skills[$idx].id", mut parse_errors)
+                                                } else if bytes_eq_str(sf.key_raw, "name") {
+                                                    has_sname = true
+                                                    sname = read_str_cursor(sf.value, "skills[$idx].name", mut parse_errors)
+                                                } else if bytes_eq_str(sf.key_raw, "description") {
+                                                    let sk_dk = try { sf.value.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                                                    if sk_dk != std.json.Kind.Null {
+                                                        sdesc = read_str_cursor(sf.value, "skills[$idx].description", mut parse_errors)
+                                                    }
+                                                } else if bytes_eq_str(sf.key_raw, "tags") {
+                                                    stags = read_str_array_cursor(sf.value, "skills[$idx].tags", mut parse_errors)
+                                                } else if bytes_eq_str(sf.key_raw, "examples") {
+                                                    sexamples = read_str_array_cursor(sf.value, "skills[$idx].examples", mut parse_errors)
+                                                } else if bytes_eq_str(sf.key_raw, "inputModes") {
+                                                    sin = read_str_array_cursor(sf.value, "skills[$idx].inputModes", mut parse_errors)
+                                                } else if bytes_eq_str(sf.key_raw, "outputModes") {
+                                                    sout = read_str_array_cursor(sf.value, "skills[$idx].outputModes", mut parse_errors)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !has_sid {
+                                        push_card_error(mut parse_errors, "skills[$idx].id", "MISSING_FIELD", "Missing required field 'skills[$idx].id'")
+                                    }
+                                    if !has_sname {
+                                        push_card_error(mut parse_errors, "skills[$idx].name", "MISSING_FIELD", "Missing required field 'skills[$idx].name'")
+                                    }
+                                    skills.push(AgentSkill {
+                                        id: sid,
+                                        name: sname,
+                                        description: sdesc,
+                                        tags: stags,
+                                        examples: sexamples,
+                                        input_modes: sin,
+                                        output_modes: sout,
+                                    })
+                                    idx += 1u64
+                                }
+                            }
+                        }
+                    }
+                } else if bytes_eq_str(k, "authentication") {
+                    let ak = try { v.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                    if ak == std.json.Kind.Null {
+                        auth_opt = Option.None
+                    } else if ak != std.json.Kind.Object {
+                        push_card_error(mut parse_errors, "authentication", "INVALID_TYPE", "'authentication' must be a JSON object")
+                    } else {
+                        let has_schemes = false
+                        let auth_schemes: Vec<str> = []
+                        let auth_creds: Option<str> = Option.None
+                        let ai = v
+                        loop {
+                            let af = try { ai.next_field()? } catch {
+                                e => {
+                                    push_card_error(mut parse_errors, "authentication", "BAD_JSON", "Malformed authentication: $e")
+                                    break
+                                }
+                            }
+                            match af {
+                                .None => break
+                                .Some(sub) => {
+                                    if bytes_eq_str(sub.key_raw, "schemes") {
+                                        has_schemes = true
+                                        auth_schemes = read_str_array_cursor(sub.value, "authentication.schemes", mut parse_errors)
+                                    } else if bytes_eq_str(sub.key_raw, "credentials") {
+                                        let cred_k = try { sub.value.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                                        if cred_k != std.json.Kind.Null {
+                                            let cred_s = try { sub.value.as_str()? } catch {
+                                                std.json.Bad { .. } => {
+                                                    push_card_error(mut parse_errors, "authentication.credentials", "INVALID_TYPE", "authentication.credentials must be a string")
+                                                    ""
+                                                }
+                                            }
+                                            if !cred_s.is_empty() {
+                                                auth_creds = Option.Some(cred_s)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !has_schemes {
+                            push_card_error(mut parse_errors, "authentication.schemes", "MISSING_FIELD", "Missing required field 'authentication.schemes'")
+                        }
+                        auth_opt = Option.Some(AgentAuthentication {
+                            schemes: auth_schemes,
+                            credentials: auth_creds,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_name { push_card_error(mut parse_errors, "name", "MISSING_FIELD", "Missing required field 'name'") }
+    if !has_url { push_card_error(mut parse_errors, "url", "MISSING_FIELD", "Missing required field 'url'") }
+    if !has_ver { push_card_error(mut parse_errors, "version", "MISSING_FIELD", "Missing required field 'version'") }
+    if !has_caps { push_card_error(mut parse_errors, "capabilities", "MISSING_FIELD", "Missing required object 'capabilities'") }
+    if !has_skills { push_card_error(mut parse_errors, "skills", "MISSING_FIELD", "Missing required array 'skills'") }
+
+    let card = AgentCard {
+        name,
+        description,
+        url,
+        version,
+        capabilities: AgentCapabilities {
+            streaming,
+            push_notifications,
+            state_transition_history,
+        },
+        default_input_modes,
+        default_output_modes,
+        skills,
+        authentication: auth_opt,
+    }
+
+    let semantic = validate_agent_card(card)
+    if parse_errors.is_empty() {
+        return semantic
+    }
+    let seen_paths: Set<str> = Set.new()
+    let combined: Vec<CardValidationError> = []
+    let i: u64 = 0u64
+    while i < parse_errors.len() {
+        let pe = parse_errors[i]
+        let _ = seen_paths.insert(pe.path.clone())
+        combined.push(pe.clone())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < semantic.errors.len() {
+        let se = semantic.errors[j]
+        if !seen_paths.contains(se.path) {
+            combined.push(se.clone())
+        }
+        j += 1u64
+    }
+
+    CardValidationReport {
+        valid: combined.is_empty(),
+        agent_name: semantic.agent_name,
+        skill_count: semantic.skill_count,
+        errors: combined,
+    }
+}
+
+fn push_str_vec_json(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, items[i])
+        i += 1u64
+    }
+    out.push_byte(']')
+}
+
+pub fn encode_agent_card_json(card: AgentCard, mut out: std.bytes.Bytes) {
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, card.name)
+    out.push_str(",\"description\":")
+    std.json.push_str(mut out, card.description)
+    out.push_str(",\"url\":")
+    std.json.push_str(mut out, card.url)
+    out.push_str(",\"version\":")
+    std.json.push_str(mut out, card.version)
+    out.push_str(",\"capabilities\":{\"streaming\":")
+    out.push_str(if card.capabilities.streaming { "true" } else { "false" })
+    out.push_str(",\"pushNotifications\":")
+    out.push_str(if card.capabilities.push_notifications { "true" } else { "false" })
+    out.push_str(",\"stateTransitionHistory\":")
+    out.push_str(if card.capabilities.state_transition_history { "true" } else { "false" })
+    out.push_str("},\"defaultInputModes\":")
+    push_str_vec_json(mut out, card.default_input_modes)
+    out.push_str(",\"defaultOutputModes\":")
+    push_str_vec_json(mut out, card.default_output_modes)
+    out.push_str(",\"skills\":[")
+    let i: u64 = 0u64
+    while i < card.skills.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let sk = card.skills[i]
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, sk.id)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, sk.name)
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, sk.description)
+        out.push_str(",\"tags\":")
+        push_str_vec_json(mut out, sk.tags)
+        if !sk.examples.is_empty() {
+            out.push_str(",\"examples\":")
+            push_str_vec_json(mut out, sk.examples)
+        }
+        if !sk.input_modes.is_empty() {
+            out.push_str(",\"inputModes\":")
+            push_str_vec_json(mut out, sk.input_modes)
+        }
+        if !sk.output_modes.is_empty() {
+            out.push_str(",\"outputModes\":")
+            push_str_vec_json(mut out, sk.output_modes)
+        }
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_byte(']')
+    match card.authentication {
+        .Some(auth) => {
+            out.push_str(",\"authentication\":{\"schemes\":")
+            push_str_vec_json(mut out, auth.schemes)
+            match auth.credentials {
+                .Some(c) => {
+                    out.push_str(",\"credentials\":")
+                    std.json.push_str(mut out, c)
+                }
+                .None => {}
+            }
+            out.push_byte('}')
+        }
+        .None => {}
+    }
+    out.push_byte('}')
+}
+
+pub fn encode_validation_report_json(report: CardValidationReport, mut out: std.bytes.Bytes) {
+    out.push_str("{\"valid\":")
+    out.push_str(if report.valid { "true" } else { "false" })
+    out.push_str(",\"agentName\":")
+    std.json.push_str(mut out, report.agent_name)
+    out.push_str(",\"skillCount\":")
+    out.push_u64(report.skill_count)
+    out.push_str(",\"errorCount\":")
+    out.push_u64(report.errors.len())
+    out.push_str(",\"errors\":[")
+    let i: u64 = 0u64
+    while i < report.errors.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let err = report.errors[i]
+        out.push_str("{\"path\":")
+        std.json.push_str(mut out, err.path)
+        out.push_str(",\"code\":")
+        std.json.push_str(mut out, err.code)
+        out.push_str(",\"message\":")
+        std.json.push_str(mut out, err.message)
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("]}")
+}
+
+// ============================================================================
+// Typed A2A Task State Machine
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum TaskState {
+    Submitted,
+    Working,
+    InputRequired,
+    Completed,
+    Failed,
+    Canceled,
+}
+
+pub fn is_terminal_state(state: TaskState) -> bool {
+    match state {
+        .Completed => true
+        .Failed => true
+        .Canceled => true
+        _ => false
+    }
+}
+
+pub fn task_state_wire_name(state: TaskState) -> str {
+    match state {
+        .Submitted => "submitted"
+        .Working => "working"
+        .InputRequired => "input-required"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Canceled => "canceled"
+    }
+}
+
+pub fn parse_task_state(raw: str) -> Option<TaskState> {
+    if raw == "submitted" {
+        Option.Some(.Submitted)
+    } else if raw == "working" {
+        Option.Some(.Working)
+    } else if raw == "input-required" {
+        Option.Some(.InputRequired)
+    } else if raw == "completed" {
+        Option.Some(.Completed)
+    } else if raw == "failed" {
+        Option.Some(.Failed)
+    } else if raw == "canceled" {
+        Option.Some(.Canceled)
+    } else {
+        Option.None
+    }
+}
+
+/// Strictly enforces legal A2A task state transitions.
+/// Terminal states (`Completed`, `Failed`, `Canceled`) are absorbing and can
+/// NEVER transition to any other state.
+pub fn is_valid_transition(from: TaskState, to: TaskState) -> bool {
+    if is_terminal_state(from) {
+        return false
+    }
+    match from {
+        .Submitted => match to {
+            .Working => true
+            .InputRequired => true
+            .Completed => true
+            .Failed => true
+            .Canceled => true
+            .Submitted => false
+        }
+        .Working => match to {
+            .Working => true
+            .InputRequired => true
+            .Completed => true
+            .Failed => true
+            .Canceled => true
+            .Submitted => false
+        }
+        .InputRequired => match to {
+            .Working => true
+            .Completed => true
+            .Failed => true
+            .Canceled => true
+            .Submitted => false
+            .InputRequired => false
+        }
+        _ => false
+    }
+}
+
+@derive(Eq, Show)
+pub struct StateTransition {
+    pub from: TaskState,
+    pub to: TaskState,
+    pub timestamp: str,
+    pub reason: str,
+}
+
+// ============================================================================
+// Ordered Parts, Messages, Artifacts & PushNotificationConfig
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum Part {
+    Text { text: str },
+    File { name: str, mime_type: str, bytes_b64: str, uri: str },
+    Data { data_json: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum MessageRole {
+    User,
+    Agent,
+}
+
+pub fn role_wire_name(role: MessageRole) -> str {
+    match role {
+        .User => "user"
+        .Agent => "agent"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Message {
+    pub role: MessageRole,
+    pub parts: Vec<Part>,
+}
+
+@derive(Eq, Show)
+pub struct Artifact {
+    pub name: str,
+    pub description: str,
+    pub index: u64,
+    pub parts: Vec<Part>,
+    pub append: bool,
+    pub last_chunk: bool,
+}
+
+@derive(Eq, Show)
+pub struct ArtifactBuilder {
+    pub name: str,
+    pub description: str,
+    pub index: u64,
+    pub parts: Vec<Part>,
+    pub append: bool,
+    pub last_chunk: bool,
+}
+
+pub fn artifact_builder(name: str, index: u64) -> ArtifactBuilder {
+    ArtifactBuilder {
+        name: name.clone(),
+        description: "",
+        index,
+        parts: [],
+        append: false,
+        last_chunk: true,
+    }
+}
+
+pub fn artifact_with_description(mut b: ArtifactBuilder, description: str) {
+    b.description = description.clone()
+}
+
+pub fn artifact_add_text(mut b: ArtifactBuilder, text: str) {
+    b.parts.push(Part.Text { text: text.clone() })
+}
+
+@derive(Eq, Show)
+pub struct FilePartSpec {
+    pub name: str,
+    pub mime_type: str,
+    pub bytes_b64: str,
+    pub uri: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChunkFlags {
+    pub append: bool,
+    pub last_chunk: bool,
+}
+
+pub fn artifact_add_file(mut b: ArtifactBuilder, spec: FilePartSpec) {
+    b.parts.push(Part.File {
+        name: spec.name.clone(),
+        mime_type: spec.mime_type.clone(),
+        bytes_b64: spec.bytes_b64.clone(),
+        uri: spec.uri.clone(),
+    })
+}
+
+pub fn artifact_add_data(mut b: ArtifactBuilder, data_json: str) {
+    b.parts.push(Part.Data { data_json: data_json.clone() })
+}
+
+pub fn artifact_set_chunk(mut b: ArtifactBuilder, flags: ChunkFlags) {
+    b.append = flags.append
+    b.last_chunk = flags.last_chunk
+}
+
+pub fn artifact_build(b: ArtifactBuilder) -> Artifact {
+    Artifact {
+        name: b.name.clone(),
+        description: b.description.clone(),
+        index: b.index,
+        parts: b.parts.clone(),
+        append: b.append,
+        last_chunk: b.last_chunk,
+    }
+}
+
+@derive(Eq, Show)
+pub struct PushNotificationConfig {
+    pub url: str,
+    pub token: str,
+    pub auth_schemes: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct TaskStatus {
+    pub state: TaskState,
+    pub message: Option<Message>,
+    pub timestamp: str,
+}
+
+@derive(Eq, Show)
+pub struct Task {
+    pub id: str,
+    pub session_id: str,
+    pub status: TaskStatus,
+    pub history: Vec<Message>,
+    pub artifacts: Vec<Artifact>,
+    pub transitions: Vec<StateTransition>,
+}
+
+@derive(Eq, Show)
+pub struct TaskSummary {
+    pub id: str,
+    pub session_id: str,
+    pub state: TaskState,
+    pub history_count: u64,
+    pub artifact_count: u64,
+    pub transition_count: u64,
+}
+
+pub fn new_task(id: str, session_id: str, initial_message: Message, timestamp: str) -> Task {
+    let history: Vec<Message> = [initial_message.clone()]
+    Task {
+        id: id.clone(),
+        session_id: session_id.clone(),
+        status: TaskStatus {
+            state: .Submitted,
+            message: Option.Some(initial_message.clone()),
+            timestamp: timestamp.clone(),
+        },
+        history,
+        artifacts: [],
+        transitions: [],
+    }
+}
+
+pub fn transition_task(
+    mut task: Task,
+    to: TaskState,
+    timestamp: str,
+    reason: str,
+    status_msg: Option<Message>,
+) -> () fails { A2aError } {
+    let from = task.status.state
+    if !is_valid_transition(from, to) {
+        fail .InvalidTransition {
+            from_state: task_state_wire_name(from),
+            to_state: task_state_wire_name(to),
+        }
+    }
+    task.transitions.push(StateTransition {
+        from,
+        to,
+        timestamp: timestamp.clone(),
+        reason: reason.clone(),
+    })
+    task.status = TaskStatus {
+        state: to,
+        message: status_msg.clone(),
+        timestamp: timestamp.clone(),
+    }
+}
+
+// ============================================================================
+// Compile-Time Algebraic-Effect Capability Boundaries
+// ============================================================================
+
+pub service TaskStoreCap {
+    fn get_task(id: str) -> Option<Task>
+    fn put_task(move task: Task)
+    fn task_count() -> u64
+}
+
+pub service PushNotifyCap {
+    fn register_push(task_id: str, config: PushNotificationConfig) -> PushNotificationConfig fails { A2aError }
+    fn fetch_push(task_id: str) -> Option<PushNotificationConfig> fails { A2aError }
+}
+
+pub service AgentTransport {
+    fn send_frame(frame: str) fails { A2aError }
+    fn recv_frame() -> str fails { A2aError }
+}
+
+struct TaskStoreState {
+    tasks: Map<str, Task>,
+}
+
+fn task_store_empty() -> TaskStoreState {
+    TaskStoreState {
+        tasks: Map.new(),
+    }
+}
+
+fn task_store_get(state: view std.sync.Shared<std.sync.Mutex<TaskStoreState>>, id: str) -> Option<Task> {
+    std.sync.Shared.with_mutex(state, |mut st| {
+        match st.tasks.lookup(id) {
+            .Some(t) => Option.Some(t.clone())
+            .None => Option.None
+        }
+    })
+}
+
+fn task_store_put(state: view std.sync.Shared<std.sync.Mutex<TaskStoreState>>, move task: Task) {
+    std.sync.Shared.with_mutex(state, |mut st| {
+        let key = task.id.clone()
+        st.tasks.insert(move key, move task)
+    })
+}
+
+fn task_store_count(state: view std.sync.Shared<std.sync.Mutex<TaskStoreState>>) -> u64 {
+    std.sync.Shared.with_mutex(state, |mut st| {
+        st.tasks.len()
+    })
+}
+
+/// Real stateful in-memory `TaskStoreCap` effect layer.
+/// Each `provide { InMemoryTaskStoreCap }` creates an isolated task store.
+pub layer InMemoryTaskStoreCap: TaskStoreCap {
+    let state: std.sync.Shared<std.sync.Mutex<TaskStoreState>> =
+        std.sync.Shared.new_mutex<TaskStoreState>(task_store_empty())
+    fn get_task(id: str) -> Option<Task> {
+        task_store_get(state, id)
+    }
+    fn put_task(move task: Task) {
+        task_store_put(state, move task)
+    }
+    fn task_count() -> u64 {
+        task_store_count(state)
+    }
+}
+
+/// Fail-closed `PushNotifyCap` layer returning A2A `-32003 PushNotificationNotSupported`.
+pub layer DeniedPushNotifyCap: PushNotifyCap {
+    fn register_push(_task_id: str, _config: PushNotificationConfig) -> PushNotificationConfig fails { A2aError } {
+        fail .PushNotificationNotSupported {
+            detail: "PushNotifyCap disabled by compile-time sandbox layer (DeniedPushNotifyCap)",
+        }
+    }
+    fn fetch_push(_task_id: str) -> Option<PushNotificationConfig> fails { A2aError } {
+        fail .PushNotificationNotSupported {
+            detail: "PushNotifyCap disabled by compile-time sandbox layer (DeniedPushNotifyCap)",
+        }
+    }
+}
+
+struct PushStoreState {
+    configs: Map<str, PushNotificationConfig>,
+}
+
+fn push_store_empty() -> PushStoreState {
+    PushStoreState {
+        configs: Map.new(),
+    }
+}
+
+fn push_store_set(
+    state: view std.sync.Shared<std.sync.Mutex<PushStoreState>>,
+    task_id: str,
+    config: PushNotificationConfig,
+) -> PushNotificationConfig {
+    std.sync.Shared.with_mutex(state, |mut st| {
+        let out = config.clone()
+        st.configs.insert(task_id.clone(), config.clone())
+        out
+    })
+}
+
+fn push_store_get(
+    state: view std.sync.Shared<std.sync.Mutex<PushStoreState>>,
+    task_id: str,
+) -> Option<PushNotificationConfig> {
+    std.sync.Shared.with_mutex(state, |mut st| {
+        match st.configs.lookup(task_id) {
+            .Some(cfg) => Option.Some(cfg.clone())
+            .None => Option.None
+        }
+    })
+}
+
+/// Stateful in-memory `PushNotifyCap` layer for trusted sandboxes & testing.
+pub layer MockPushNotifyCap: PushNotifyCap {
+    let state: std.sync.Shared<std.sync.Mutex<PushStoreState>> =
+        std.sync.Shared.new_mutex<PushStoreState>(push_store_empty())
+    fn register_push(task_id: str, config: PushNotificationConfig) -> PushNotificationConfig fails { A2aError } {
+        if !is_valid_http_url(config.url) {
+            fail .InvalidParams { detail: "pushNotificationConfig.url must use http:// or https://" }
+        }
+        push_store_set(state, task_id, config)
+    }
+    fn fetch_push(task_id: str) -> Option<PushNotificationConfig> fails { A2aError } {
+        push_store_get(state, task_id)
+    }
+}
+
+/// Compile-time read-only inspection helper.
+/// Declares ONLY `needs { TaskStoreCap }`, so Blood's type-and-effect system
+/// statically guarantees it can never invoke `PushNotifyCap` or `AgentTransport`.
+pub fn inspect_task_readonly(task_id: str) -> TaskSummary needs { TaskStoreCap } fails { A2aError } {
+    match TaskStoreCap.get_task(task_id) {
+        .None => fail .TaskNotFound { task_id: task_id.clone() }
+        .Some(t) => TaskSummary {
+            id: t.id,
+            session_id: t.session_id,
+            state: t.status.state,
+            history_count: t.history.len(),
+            artifact_count: t.artifacts.len(),
+            transition_count: t.transitions.len(),
+        }
+    }
+}
+
+// ============================================================================
+// JSON Serialization Helpers (A2A Wire Format)
+// ============================================================================
+
+pub fn encode_part_json(part: Part, mut out: std.bytes.Bytes) {
+    match part {
+        .Text { text } => {
+            out.push_str("{\"type\":\"text\",\"text\":")
+            std.json.push_str(mut out, text)
+            out.push_byte('}')
+        }
+        .File { name, mime_type, bytes_b64, uri } => {
+            out.push_str("{\"type\":\"file\",\"file\":{\"name\":")
+            std.json.push_str(mut out, name)
+            out.push_str(",\"mimeType\":")
+            std.json.push_str(mut out, mime_type)
+            if !bytes_b64.is_empty() {
+                out.push_str(",\"bytes\":")
+                std.json.push_str(mut out, bytes_b64)
+            }
+            if !uri.is_empty() {
+                out.push_str(",\"uri\":")
+                std.json.push_str(mut out, uri)
+            }
+            out.push_str("}}")
+        }
+        .Data { data_json } => {
+            out.push_str("{\"type\":\"data\",\"data\":")
+            out.push_str(data_json)
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn encode_message_json(msg: Message, mut out: std.bytes.Bytes) {
+    out.push_str("{\"role\":")
+    std.json.push_str(mut out, role_wire_name(msg.role))
+    out.push_str(",\"parts\":[")
+    let i: u64 = 0u64
+    while i < msg.parts.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        encode_part_json(msg.parts[i], mut out)
+        i += 1u64
+    }
+    out.push_str("]}")
+}
+
+pub fn encode_artifact_json(art: Artifact, mut out: std.bytes.Bytes) {
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, art.name)
+    if !art.description.is_empty() {
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, art.description)
+    }
+    out.push_str(",\"index\":")
+    out.push_u64(art.index)
+    out.push_str(",\"parts\":[")
+    let i: u64 = 0u64
+    while i < art.parts.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        encode_part_json(art.parts[i], mut out)
+        i += 1u64
+    }
+    out.push_str("],\"append\":")
+    out.push_str(if art.append { "true" } else { "false" })
+    out.push_str(",\"lastChunk\":")
+    out.push_str(if art.last_chunk { "true" } else { "false" })
+    out.push_byte('}')
+}
+
+pub fn encode_task_status_json(st: TaskStatus, mut out: std.bytes.Bytes) {
+    out.push_str("{\"state\":")
+    std.json.push_str(mut out, task_state_wire_name(st.state))
+    match st.message {
+        .Some(m) => {
+            out.push_str(",\"message\":")
+            encode_message_json(m, mut out)
+        }
+        .None => {}
+    }
+    out.push_str(",\"timestamp\":")
+    std.json.push_str(mut out, st.timestamp)
+    out.push_byte('}')
+}
+
+pub fn encode_task_json(task: Task, history_limit: Option<u64>, mut out: std.bytes.Bytes) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, task.id)
+    out.push_str(",\"sessionId\":")
+    std.json.push_str(mut out, task.session_id)
+    out.push_str(",\"status\":")
+    encode_task_status_json(task.status, mut out)
+
+    // History (respect optional historyLength from tail)
+    out.push_str(",\"history\":[")
+    let total_h = task.history.len()
+    let start_h = match history_limit {
+        .Some(lim) => if lim < total_h { total_h - lim } else { 0u64 }
+        .None => 0u64
+    }
+    let i = start_h
+    while i < total_h {
+        if i > start_h {
+            out.push_byte(',')
+        }
+        encode_message_json(task.history[i], mut out)
+        i += 1u64
+    }
+    out.push_str("],\"artifacts\":[")
+    let a: u64 = 0u64
+    while a < task.artifacts.len() {
+        if a > 0u64 {
+            out.push_byte(',')
+        }
+        encode_artifact_json(task.artifacts[a], mut out)
+        a += 1u64
+    }
+    out.push_str("],\"transitions\":[")
+    let t: u64 = 0u64
+    while t < task.transitions.len() {
+        if t > 0u64 {
+            out.push_byte(',')
+        }
+        let tr = task.transitions[t]
+        out.push_str("{\"from\":")
+        std.json.push_str(mut out, task_state_wire_name(tr.from))
+        out.push_str(",\"to\":")
+        std.json.push_str(mut out, task_state_wire_name(tr.to))
+        out.push_str(",\"timestamp\":")
+        std.json.push_str(mut out, tr.timestamp)
+        out.push_str(",\"reason\":")
+        std.json.push_str(mut out, tr.reason)
+        out.push_byte('}')
+        t += 1u64
+    }
+    out.push_str("]}")
+}
+
+pub fn encode_push_config_json(task_id: str, cfg: PushNotificationConfig, mut out: std.bytes.Bytes) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, task_id)
+    out.push_str(",\"pushNotificationConfig\":{\"url\":")
+    std.json.push_str(mut out, cfg.url)
+    if !cfg.token.is_empty() {
+        out.push_str(",\"token\":")
+        std.json.push_str(mut out, cfg.token)
+    }
+    if !cfg.auth_schemes.is_empty() {
+        out.push_str(",\"authentication\":{\"schemes\":")
+        push_str_vec_json(mut out, cfg.auth_schemes)
+        out.push_byte('}')
+    }
+    out.push_str("}}")
+}
+
+pub fn write_rpc_error(mut out: std.bytes.Bytes, id: RequestId, code: RpcErrorCode, detail: str) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_request_id(mut out, id)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(error_code_value(code))
+    out.push_str(",\"message\":")
+    let msg = if detail.is_empty() { error_code_default_message(code) } else { detail }
+    std.json.push_str(mut out, msg)
+    out.push_str("}}\n")
+}
+
+fn write_rpc_result_prefix(mut out: std.bytes.Bytes, id: RequestId) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_request_id(mut out, id)
+    out.push_str(",\"result\":")
+}
+
+// ============================================================================
+// JSON-RPC 2.0 Parsing Helpers
+// ============================================================================
+
+fn parse_part_cursor(c: std.json.Cursor) -> Part fails { A2aError } {
+    let k = try { c.kind()? } catch { _ => fail .InvalidParams { detail: "part must be a JSON object" } }
+    if k != std.json.Kind.Object {
+        fail .InvalidParams { detail: "part must be a JSON object" }
+    }
+    let ptype = try { c.field("type")?.as_str()? } catch {
+        _ => fail .InvalidParams { detail: "part requires string 'type' ('text', 'file', or 'data')" }
+    }
+    if ptype == "text" {
+        let text = try { c.field("text")?.as_str()? } catch {
+            _ => fail .InvalidParams { detail: "text part requires string 'text'" }
+        }
+        Part.Text { text }
+    } else if ptype == "file" {
+        let fobj = try { c.field("file")? } catch {
+            _ => fail .InvalidParams { detail: "file part requires object 'file'" }
+        }
+        let fk = try { fobj.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+        if fk != std.json.Kind.Object {
+            fail .InvalidParams { detail: "file part 'file' must be a JSON object" }
+        }
+        let fname = try { fobj.str_or("name", "unnamed")? } catch { std.json.Bad { .. } => "unnamed" }
+        let mime = try { fobj.str_or("mimeType", "application/octet-stream")? } catch { std.json.Bad { .. } => "application/octet-stream" }
+        if !is_supported_content_type(mime) {
+            fail .ContentTypeNotSupported { mime_type: mime }
+        }
+        let bytes_b64 = try { fobj.str_or("bytes", "")? } catch {
+            e => fail .InvalidParams { detail: "file.bytes must be a base64 string: $e" }
+        }
+        let uri = try { fobj.str_or("uri", "")? } catch {
+            e => fail .InvalidParams { detail: "file.uri must be a string: $e" }
+        }
+        if bytes_b64.is_empty() && uri.is_empty() {
+            fail .InvalidParams { detail: "file part requires 'bytes' or 'uri'" }
+        }
+        Part.File { name: fname, mime_type: mime, bytes_b64, uri }
+    } else if ptype == "data" {
+        let dobj = try { c.field("data")? } catch {
+            _ => fail .InvalidParams { detail: "data part requires 'data' field" }
+        }
+        let raw_b = try { dobj.raw()? } catch {
+            _ => fail .InvalidParams { detail: "invalid data payload" }
+        }
+        let raw_s = try { std.text.from_utf8_slice(raw_b)? } catch {
+            _ => fail .InvalidParams { detail: "non-UTF8 data payload" }
+        }
+        Part.Data { data_json: raw_s }
+    } else {
+        fail .ContentTypeNotSupported { mime_type: ptype }
+    }
+}
+
+fn parse_message_cursor(c: std.json.Cursor) -> Message fails { A2aError } {
+    let k = try { c.kind()? } catch { _ => fail .InvalidParams { detail: "message must be a JSON object" } }
+    if k != std.json.Kind.Object {
+        fail .InvalidParams { detail: "message must be a JSON object" }
+    }
+    let role_str = try { c.field("role")?.as_str()? } catch {
+        _ => fail .InvalidParams { detail: "message requires 'role' ('user' or 'agent')" }
+    }
+    let role = if role_str == "user" {
+        MessageRole.User
+    } else if role_str == "agent" {
+        MessageRole.Agent
+    } else {
+        fail .InvalidParams { detail: "message.role must be 'user' or 'agent'" }
+    }
+
+    let parts_cur = try { c.field("parts")? } catch {
+        _ => fail .InvalidParams { detail: "message requires 'parts' array" }
+    }
+    let pk = try { parts_cur.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+    if pk != std.json.Kind.Array {
+        fail .InvalidParams { detail: "message.parts must be a JSON array" }
+    }
+    let parts: Vec<Part> = []
+    let iter = parts_cur
+    loop {
+        let next = try { iter.next_elem()? } catch {
+            e => fail .InvalidParams { detail: "invalid part element: $e" }
+        }
+        match next {
+            .None => break
+            .Some(el) => {
+                let part = parse_part_cursor(el)?
+                parts.push(part)
+            }
+        }
+    }
+    if parts.is_empty() {
+        fail .InvalidParams { detail: "message.parts must contain at least one part" }
+    }
+    Message { role, parts }
+}
+
+fn parse_push_config_cursor(c: std.json.Cursor) -> PushNotificationConfig fails { A2aError } {
+    let k = try { c.kind()? } catch { _ => fail .InvalidParams { detail: "pushNotificationConfig must be an object" } }
+    if k != std.json.Kind.Object {
+        fail .InvalidParams { detail: "pushNotificationConfig must be an object" }
+    }
+    let url = try { c.field("url")?.as_str()? } catch {
+        _ => fail .InvalidParams { detail: "pushNotificationConfig requires string 'url'" }
+    }
+    if !is_valid_http_url(url) {
+        fail .InvalidParams { detail: "pushNotificationConfig.url must use http:// or https://" }
+    }
+    let token = try { c.str_or("token", "")? } catch {
+        e => fail .InvalidParams { detail: "pushNotificationConfig.token must be a string: $e" }
+    }
+    let schemes: Vec<str> = []
+    let auth_opt: Option<std.json.Cursor> = try { c.get_field("authentication")? } catch { std.json.Bad { .. } => Option.None }
+    match auth_opt {
+        .Some(ac) => {
+            schemes = read_opt_str_array(ac, "schemes")
+        }
+        .None => {}
+    }
+    PushNotificationConfig {
+        url,
+        token,
+        auth_schemes: schemes,
+    }
+}
+
+fn first_text_part(msg: Message) -> str {
+    let i: u64 = 0u64
+    while i < msg.parts.len() {
+        match msg.parts[i] {
+            .Text { text } => return text.clone()
+            _ => {}
+        }
+        i += 1u64
+    }
+    ""
+}
+
+// ============================================================================
+// A2A JSON-RPC 2.0 Method Handlers
+// ============================================================================
+
+fn build_response_artifact(task_id: str, user_msg: Message, art_idx: u64) -> Artifact {
+    let b = artifact_builder("task-result", art_idx)
+    artifact_with_description(mut b, "Structured A2A task artifact produced by blood-a2a")
+    let summary_text = first_text_part(user_msg)
+    let reply_text = if summary_text.is_empty() {
+        "Processed task $task_id (${user_msg.parts.len()} parts)"
+    } else {
+        "Processed: $summary_text"
+    }
+    artifact_add_text(mut b, reply_text)
+    let i: u64 = 0u64
+    while i < user_msg.parts.len() {
+        match user_msg.parts[i] {
+            .File { name, mime_type, bytes_b64, uri } => {
+                artifact_add_file(mut b, FilePartSpec {
+                    name: name.clone(),
+                    mime_type: mime_type.clone(),
+                    bytes_b64: bytes_b64.clone(),
+                    uri: uri.clone(),
+                })
+            }
+            .Data { data_json } => {
+                artifact_add_data(mut b, data_json)
+            }
+            .Text { .. } => {}
+        }
+        i += 1u64
+    }
+    artifact_add_data(
+        mut b,
+        "{\"protocol\":\"a2a\",\"sdk\":\"blood-a2a\",\"version\":\"$SDK_VERSION\",\"inputParts\":${user_msg.parts.len()}}",
+    )
+    artifact_set_chunk(mut b, ChunkFlags { append: false, last_chunk: true })
+    artifact_build(b)
+}
+
+fn execute_task_send(
+    params: std.json.Cursor,
+) -> (Task, Artifact) needs { TaskStoreCap } fails { A2aError } {
+    let pk = try { params.kind()? } catch { _ => fail .InvalidParams { detail: "params must be an object" } }
+    if pk != std.json.Kind.Object {
+        fail .InvalidParams { detail: "params must be an object" }
+    }
+    let task_id = try { params.field("id")?.as_str()? } catch {
+        _ => fail .InvalidParams { detail: "tasks/send requires non-empty string 'id'" }
+    }
+    if task_id.trim().is_empty() {
+        fail .InvalidParams { detail: "tasks/send 'id' must not be empty" }
+    }
+    let session_id = try { params.str_or("sessionId", "sess-default")? } catch { std.json.Bad { .. } => "sess-default" }
+
+    // Optional acceptedOutputModes content-type negotiation
+    let accepted = read_opt_str_array(params, "acceptedOutputModes")
+    if !accepted.is_empty() {
+        let any_supported = false
+        let m: u64 = 0u64
+        while m < accepted.len() {
+            if is_supported_content_type(accepted[m]) {
+                any_supported = true
+                break
+            }
+            m += 1u64
+        }
+        if !any_supported {
+            fail .ContentTypeNotSupported { mime_type: accepted[0u64].clone() }
+        }
+    }
+
+    let msg_cur = try { params.field("message")? } catch {
+        _ => fail .InvalidParams { detail: "tasks/send requires 'message' object" }
+    }
+    let user_msg = parse_message_cursor(msg_cur)?
+
+    // Optional targetState inside metadata to support multi-turn/active/failed workflows
+    let target_state = TaskState.Completed
+    let meta_opt: Option<std.json.Cursor> = try { params.get_field("metadata")? } catch { std.json.Bad { .. } => Option.None }
+    match meta_opt {
+        .Some(mc) => {
+            let ts_opt: Option<str> = try { mc.opt_str("targetState")? } catch { std.json.Bad { .. } => Option.None }
+            match ts_opt {
+                .Some(ts_raw) => {
+                    match parse_task_state(ts_raw) {
+                        .Some(parsed_ts) => target_state = parsed_ts
+                        .None => fail .InvalidParams { detail: "Unknown metadata.targetState '$ts_raw'" }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    let existing_opt = TaskStoreCap.get_task(task_id)
+    let task = match existing_opt {
+        .Some(existing) => {
+            let t = existing
+            t.history.push(user_msg.clone())
+            transition_task(
+                mut t,
+                .Working,
+                "2026-12-31T00:00:01Z",
+                "resumed by tasks/send",
+                Option.Some(user_msg.clone()),
+            )?
+            t
+        }
+        .None => {
+            let t = new_task(task_id, session_id, user_msg, "2026-12-31T00:00:00Z")
+            transition_task(
+                mut t,
+                .Working,
+                "2026-12-31T00:00:01Z",
+                "accepted by blood-a2a dispatcher",
+                Option.None,
+            )?
+            t
+        }
+    }
+
+    let art = build_response_artifact(task_id, user_msg, task.artifacts.len())
+
+    match target_state {
+        .Working => {
+            // Stay in Working state (allows subsequent tasks/cancel or continuation)
+        }
+        .InputRequired => {
+            let ask_msg = Message {
+                role: .Agent,
+                parts: [Part.Text { text: "Additional input required to finalize task $task_id" }],
+            }
+            task.history.push(ask_msg.clone())
+            transition_task(
+                mut task,
+                .InputRequired,
+                "2026-12-31T00:00:02Z",
+                "awaiting caller follow-up",
+                Option.Some(ask_msg),
+            )?
+        }
+        .Failed => {
+            let fail_msg = Message {
+                role: .Agent,
+                parts: [Part.Text { text: "Task $task_id transitioned to failed state" }],
+            }
+            task.history.push(fail_msg.clone())
+            transition_task(
+                mut task,
+                .Failed,
+                "2026-12-31T00:00:02Z",
+                "marked failed by execution metadata",
+                Option.Some(fail_msg),
+            )?
+        }
+        .Canceled => {
+            transition_task(
+                mut task,
+                .Canceled,
+                "2026-12-31T00:00:02Z",
+                "canceled during execution",
+                Option.None,
+            )?
+        }
+        .Submitted => {
+            // Explicitly trigger transition validation error (Working -> Submitted is illegal)
+            transition_task(
+                mut task,
+                .Submitted,
+                "2026-12-31T00:00:02Z",
+                "illegal backward transition",
+                Option.None,
+            )?
+        }
+        .Completed => {
+            let reply_msg = Message {
+                role: .Agent,
+                parts: [Part.Text { text: "Completed task $task_id" }],
+            }
+            task.history.push(reply_msg.clone())
+            task.artifacts.push(art.clone())
+            transition_task(
+                mut task,
+                .Completed,
+                "2026-12-31T00:00:02Z",
+                "artifact generated and task finalized",
+                Option.Some(reply_msg),
+            )?
+        }
+    }
+
+    let stored = task.clone()
+    TaskStoreCap.put_task(move stored)
+    (task, art)
+}
+
+fn emit_sse_status_event(
+    mut out: std.bytes.Bytes,
+    id: RequestId,
+    task_id: str,
+    state: TaskState,
+    timestamp: str,
+    is_final: bool,
+) {
+    out.push_str("event: status\ndata: {\"jsonrpc\":\"2.0\",\"id\":")
+    push_request_id(mut out, id)
+    out.push_str(",\"result\":{\"id\":")
+    std.json.push_str(mut out, task_id)
+    out.push_str(",\"status\":{\"state\":")
+    std.json.push_str(mut out, task_state_wire_name(state))
+    out.push_str(",\"timestamp\":")
+    std.json.push_str(mut out, timestamp)
+    out.push_str("},\"final\":")
+    out.push_str(if is_final { "true" } else { "false" })
+    out.push_str("}}\n\n")
+}
+
+fn emit_sse_artifact_event(mut out: std.bytes.Bytes, id: RequestId, task_id: str, art: Artifact) {
+    out.push_str("event: artifact\ndata: {\"jsonrpc\":\"2.0\",\"id\":")
+    push_request_id(mut out, id)
+    out.push_str(",\"result\":{\"id\":")
+    std.json.push_str(mut out, task_id)
+    out.push_str(",\"artifact\":")
+    encode_artifact_json(art, mut out)
+    out.push_str("}}\n\n")
+}
+
+fn map_error_and_write(mut out: std.bytes.Bytes, id: RequestId, err: A2aError) {
+    match err {
+        .TaskNotFound { task_id } => {
+            write_rpc_error(mut out, id, .TaskNotFound, "Task not found: $task_id")
+        }
+        .TaskNotCancelable { task_id, state } => {
+            write_rpc_error(mut out, id, .TaskNotCancelable, "Task '$task_id' cannot be canceled in terminal state '$state'")
+        }
+        .InvalidTransition { from_state, to_state } => {
+            write_rpc_error(mut out, id, .InvalidParams, "Illegal state transition: $from_state -> $to_state")
+        }
+        .PushNotificationNotSupported { detail } => {
+            write_rpc_error(mut out, id, .PushNotificationNotSupported, detail)
+        }
+        .UnsupportedOperation { method } => {
+            write_rpc_error(mut out, id, .UnsupportedOperation, "Operation '$method' is not supported")
+        }
+        .ContentTypeNotSupported { mime_type } => {
+            write_rpc_error(mut out, id, .ContentTypeNotSupported, "Unsupported content type: $mime_type")
+        }
+        .InvalidParams { detail } => {
+            write_rpc_error(mut out, id, .InvalidParams, detail)
+        }
+        .CapabilityDenied { capability, operation } => {
+            write_rpc_error(mut out, id, .PushNotificationNotSupported, "Capability $capability denied for $operation")
+        }
+        .BadJson { detail } => {
+            write_rpc_error(mut out, id, .ParseError, detail)
+        }
+        .InvalidFrame { detail } => {
+            write_rpc_error(mut out, id, .InvalidRequest, detail)
+        }
+        .TransportClosed => {
+            write_rpc_error(mut out, id, .InternalError, "Transport closed")
+        }
+    }
+}
+
+/// Dispatches a single A2A JSON-RPC 2.0 frame line into `out`.
+/// `caps` reflects the active capability layers and is surfaced accurately in
+/// `agent/card` responses and `tasks/sendSubscribe` streaming enforcement.
+/// Returns 1 if a frame was processed, 0 for blank lines.
+pub fn handle_a2a_frame(
+    line_bytes: [u8],
+    caps: SandboxCaps,
+    mut out: std.bytes.Bytes,
+) -> u64 needs { TaskStoreCap, PushNotifyCap } {
+    // Trim leading/trailing ASCII whitespace
+    let start: u64 = 0u64
+    let end = line_bytes.len()
+    while start < end && (line_bytes[start] == ' ' || line_bytes[start] == '\t' || line_bytes[start] == '\r' || line_bytes[start] == '\n') {
+        start += 1u64
+    }
+    while end > start && (line_bytes[end - 1u64] == ' ' || line_bytes[end - 1u64] == '\t' || line_bytes[end - 1u64] == '\r' || line_bytes[end - 1u64] == '\n') {
+        end -= 1u64
+    }
+    if start >= end {
+        return 0u64
+    }
+    let slice = line_bytes[start..end]
+
+    // Strict JSON syntax validation + zero trailing non-whitespace bytes
+    if !has_valid_single_json_root(slice) {
+        write_rpc_error(mut out, RequestId.Null, .ParseError, "Parse error: invalid JSON or trailing garbage")
+        return 1u64
+    }
+
+    let root = std.json.Cursor.new(slice)
+    let rk = try { root.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+    if rk != std.json.Kind.Object {
+        write_rpc_error(mut out, RequestId.Null, .InvalidRequest, "Invalid Request: top-level JSON value must be an object")
+        return 1u64
+    }
+
+    // Parse ID if present (notification if absent)
+    let has_id = false
+    let req_id = RequestId.Null
+    let id_opt: Option<std.json.Cursor> = try { root.get_field("id")? } catch { std.json.Bad { .. } => Option.None }
+    match id_opt {
+        .Some(idc) => {
+            has_id = true
+            let parsed = try { parse_request_id_cursor(idc)? } catch {
+                e => {
+                    map_error_and_write(mut out, RequestId.Null, e)
+                    return 1u64
+                }
+            }
+            req_id = parsed
+        }
+        .None => {}
+    }
+
+    // Check jsonrpc == "2.0"
+    let ver_opt: Option<str> = try { root.opt_str("jsonrpc")? } catch { std.json.Bad { .. } => Option.None }
+    let valid_ver = match ver_opt {
+        .Some(v) => v == "2.0"
+        .None => false
+    }
+    if !valid_ver {
+        write_rpc_error(mut out, req_id, .InvalidRequest, "Invalid Request: jsonrpc must be \"2.0\"")
+        return 1u64
+    }
+
+    let method_opt: Option<str> = try { root.opt_str("method")? } catch { std.json.Bad { .. } => Option.None }
+    let method = match method_opt {
+        .Some(m) => {
+            if m.is_empty() {
+                write_rpc_error(mut out, req_id, .InvalidRequest, "Invalid Request: method must be a non-empty string")
+                return 1u64
+            }
+            m
+        }
+        .None => {
+            write_rpc_error(mut out, req_id, .InvalidRequest, "Invalid Request: missing string 'method'")
+            return 1u64
+        }
+    }
+
+    // Notifications (no id) produce no wire response
+    if !has_id {
+        return 1u64
+    }
+
+    if method == "agent/card" {
+        write_rpc_result_prefix(mut out, req_id)
+        encode_agent_card_json(default_agent_card_with_caps(caps), mut out)
+        out.push_str("}\n")
+        return 1u64
+    }
+
+    let params_opt: Option<std.json.Cursor> = try { root.get_field("params")? } catch { std.json.Bad { .. } => Option.None }
+
+    if method == "tasks/send" {
+        match params_opt {
+            .None => write_rpc_error(mut out, req_id, .InvalidParams, "tasks/send requires 'params' object")
+            .Some(pc) => {
+                try {
+                    let (task, _art) = execute_task_send(pc)?
+                    write_rpc_result_prefix(mut out, req_id)
+                    encode_task_json(task, Option.None, mut out)
+                    out.push_str("}\n")
+                } catch {
+                    e => map_error_and_write(mut out, req_id, e)
+                }
+            }
+        }
+        return 1u64
+    }
+
+    if method == "tasks/sendSubscribe" {
+        if !caps.streaming {
+            write_rpc_error(mut out, req_id, .UnsupportedOperation, "Streaming (tasks/sendSubscribe) is disabled in this sandbox")
+            return 1u64
+        }
+        match params_opt {
+            .None => write_rpc_error(mut out, req_id, .InvalidParams, "tasks/sendSubscribe requires 'params' object")
+            .Some(pc) => {
+                try {
+                    let (task, art) = execute_task_send(pc)?
+                    emit_sse_status_event(mut out, req_id, task.id, .Submitted, "2026-12-31T00:00:00Z", false)
+                    emit_sse_status_event(mut out, req_id, task.id, .Working, "2026-12-31T00:00:01Z", false)
+                    if task.status.state == .Completed {
+                        emit_sse_artifact_event(mut out, req_id, task.id, art)
+                    }
+                    emit_sse_status_event(
+                        mut out,
+                        req_id,
+                        task.id,
+                        task.status.state,
+                        task.status.timestamp,
+                        true,
+                    )
+                } catch {
+                    e => map_error_and_write(mut out, req_id, e)
+                }
+            }
+        }
+        return 1u64
+    }
+
+    if method == "tasks/get" {
+        match params_opt {
+            .None => write_rpc_error(mut out, req_id, .InvalidParams, "tasks/get requires 'params' object")
+            .Some(pc) => {
+                let tid = try { pc.field("id")?.as_str()? } catch {
+                    std.json.Bad { .. } => {
+                        write_rpc_error(mut out, req_id, .InvalidParams, "tasks/get requires string 'id'")
+                        return 1u64
+                    }
+                }
+                let hlen = try { pc.opt_u64("historyLength")? } catch {
+                    std.json.Bad { .. } => {
+                        write_rpc_error(mut out, req_id, .InvalidParams, "historyLength must be a non-negative integer")
+                        return 1u64
+                    }
+                }
+                match TaskStoreCap.get_task(tid) {
+                    .None => write_rpc_error(mut out, req_id, .TaskNotFound, "Task not found: $tid")
+                    .Some(task) => {
+                        write_rpc_result_prefix(mut out, req_id)
+                        encode_task_json(task, hlen, mut out)
+                        out.push_str("}\n")
+                    }
+                }
+            }
+        }
+        return 1u64
+    }
+
+    if method == "tasks/cancel" {
+        match params_opt {
+            .None => write_rpc_error(mut out, req_id, .InvalidParams, "tasks/cancel requires 'params' object")
+            .Some(pc) => {
+                let tid = try { pc.field("id")?.as_str()? } catch {
+                    std.json.Bad { .. } => {
+                        write_rpc_error(mut out, req_id, .InvalidParams, "tasks/cancel requires string 'id'")
+                        return 1u64
+                    }
+                }
+                match TaskStoreCap.get_task(tid) {
+                    .None => write_rpc_error(mut out, req_id, .TaskNotFound, "Task not found: $tid")
+                    .Some(existing) => {
+                        if is_terminal_state(existing.status.state) {
+                            write_rpc_error(
+                                mut out,
+                                req_id,
+                                .TaskNotCancelable,
+                                "Task '$tid' cannot be canceled in terminal state '${task_state_wire_name(existing.status.state)}'",
+                            )
+                        } else {
+                            let t = existing
+                            try {
+                                transition_task(
+                                    mut t,
+                                    .Canceled,
+                                    "2026-12-31T00:00:03Z",
+                                    "canceled by client request",
+                                    Option.None,
+                                )?
+                                let saved = t.clone()
+                                TaskStoreCap.put_task(move saved)
+                                write_rpc_result_prefix(mut out, req_id)
+                                encode_task_json(t, Option.None, mut out)
+                                out.push_str("}\n")
+                            } catch {
+                                e => map_error_and_write(mut out, req_id, e)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return 1u64
+    }
+
+    if method == "tasks/pushNotification/set" {
+        match params_opt {
+            .None => write_rpc_error(mut out, req_id, .InvalidParams, "tasks/pushNotification/set requires 'params'")
+            .Some(pc) => {
+                let tid = try { pc.field("id")?.as_str()? } catch {
+                    std.json.Bad { .. } => {
+                        write_rpc_error(mut out, req_id, .InvalidParams, "tasks/pushNotification/set requires string 'id'")
+                        return 1u64
+                    }
+                }
+                let cfg_cur = try { pc.field("pushNotificationConfig")? } catch {
+                    std.json.Bad { .. } => {
+                        write_rpc_error(mut out, req_id, .InvalidParams, "tasks/pushNotification/set requires 'pushNotificationConfig'")
+                        return 1u64
+                    }
+                }
+                try {
+                    let cfg = parse_push_config_cursor(cfg_cur)?
+                    let _summary = inspect_task_readonly(tid)?
+                    let registered = PushNotifyCap.register_push(tid, cfg)?
+                    write_rpc_result_prefix(mut out, req_id)
+                    encode_push_config_json(tid, registered, mut out)
+                    out.push_str("}\n")
+                } catch {
+                    e => map_error_and_write(mut out, req_id, e)
+                }
+            }
+        }
+        return 1u64
+    }
+
+    if method == "tasks/pushNotification/get" {
+        match params_opt {
+            .None => write_rpc_error(mut out, req_id, .InvalidParams, "tasks/pushNotification/get requires 'params'")
+            .Some(pc) => {
+                let tid = try { pc.field("id")?.as_str()? } catch {
+                    std.json.Bad { .. } => {
+                        write_rpc_error(mut out, req_id, .InvalidParams, "tasks/pushNotification/get requires string 'id'")
+                        return 1u64
+                    }
+                }
+                try {
+                    let _summary = inspect_task_readonly(tid)?
+                    match PushNotifyCap.fetch_push(tid)? {
+                        .None => write_rpc_error(mut out, req_id, .TaskNotFound, "No push notification config registered for task '$tid'")
+                        .Some(cfg) => {
+                            write_rpc_result_prefix(mut out, req_id)
+                            encode_push_config_json(tid, cfg, mut out)
+                            out.push_str("}\n")
+                        }
+                    }
+                } catch {
+                    e => map_error_and_write(mut out, req_id, e)
+                }
+            }
+        }
+        return 1u64
+    }
+
+    if method == "tasks/resubscribe" {
+        write_rpc_error(mut out, req_id, .UnsupportedOperation, "tasks/resubscribe is not supported by this agent")
+        return 1u64
+    }
+
+    write_rpc_error(mut out, req_id, .MethodNotFound, "Method not found: $method")
+    1u64
+}
+
+priv fn dispatch_lines_in_scope(
+    input: [u8],
+    caps: SandboxCaps,
+    mut out: std.bytes.Bytes,
+) -> u64 needs { TaskStoreCap, PushNotifyCap } {
+    let handled: u64 = 0u64
+    let n = input.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(input, pos, n, '\n')
+        let line_end = if nl < n { nl } else { n }
+        handled += handle_a2a_frame(input[pos..line_end], caps, mut out)
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+    handled
+}
+
+/// Pure-Blood NDJSON batch dispatcher backed by compile-time capability layers.
+/// `caps_mask`:
+///   - bit 0 (`CAP_PUSH_NOTIFY` = 1): enables `MockPushNotifyCap` (otherwise fail-closed `DeniedPushNotifyCap`)
+///   - bit 1 (`CAP_DISABLE_STREAMING` = 2): disables `tasks/sendSubscribe` (returns `-32004`)
+pub fn dispatch_a2a_ndjson(input: [u8], caps_mask: u32, mut out: std.bytes.Bytes) -> u64 {
+    let push_enabled = (caps_mask & CAP_PUSH_NOTIFY) != 0u32
+    let streaming_enabled = (caps_mask & CAP_DISABLE_STREAMING) == 0u32
+    let caps = SandboxCaps {
+        push_notifications: push_enabled,
+        streaming: streaming_enabled,
+    }
+    if push_enabled {
+        provide { InMemoryTaskStoreCap, MockPushNotifyCap } {
+            dispatch_lines_in_scope(input, caps, mut out)
+        }
+    } else {
+        provide { InMemoryTaskStoreCap, DeniedPushNotifyCap } {
+            dispatch_lines_in_scope(input, caps, mut out)
+        }
+    }
+}
+
+// ============================================================================
+// Stdio Transport & Incremental NDJSON Server
+// ============================================================================
+
+struct StdioRxState {
+    pending: Vec<u8>,
+}
+
+priv fn stdio_rx_empty() -> StdioRxState {
+    StdioRxState { pending: [] }
+}
+
+priv fn stdio_rx_pop_line(
+    state: view std.sync.Shared<std.sync.Mutex<StdioRxState>>,
+) -> Option<Vec<u8>> fails { A2aError } {
+    std.sync.Shared.with_mutex(state, |mut st| {
+        let len = st.pending.len()
+        let view = st.pending.view_of()
+        let nl = std.bytes.find_byte(view, 0u64, len, '\n')
+        if nl < len {
+            if nl > MAX_FRAME_BYTES {
+                fail A2aError.InvalidFrame { detail: "NDJSON frame exceeds 1 MiB limit" }
+            }
+            let line_end = if nl > 0u64 && view[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+            let line = st.pending.slice(0u64, line_end)
+            let rem = if nl + 1u64 < len { st.pending.slice(nl + 1u64, len) } else { [] }
+            st.pending = rem
+            Option.Some(line)
+        } else {
+            if len > MAX_FRAME_BYTES {
+                fail A2aError.InvalidFrame { detail: "NDJSON frame exceeds 1 MiB limit" }
+            }
+            Option.None
+        }
+    })
+}
+
+priv fn stdio_rx_append(
+    state: view std.sync.Shared<std.sync.Mutex<StdioRxState>>,
+    bytes: [u8],
+) fails { A2aError } {
+    std.sync.Shared.with_mutex(state, |mut st| {
+        let i: u64 = 0u64
+        while i < bytes.len() {
+            st.pending.push(bytes[i])
+            i += 1u64
+        }
+        if st.pending.len() > MAX_FRAME_BYTES + 1u64 {
+            // Allow up to MAX_FRAME_BYTES plus a trailing '\n'
+            let view = st.pending.view_of()
+            let nl = std.bytes.find_byte(view, 0u64, st.pending.len(), '\n')
+            if nl > MAX_FRAME_BYTES {
+                fail A2aError.InvalidFrame { detail: "NDJSON frame exceeds 1 MiB limit" }
+            }
+        }
+    })
+}
+
+priv fn stdio_rx_drain_eof(
+    state: view std.sync.Shared<std.sync.Mutex<StdioRxState>>,
+) -> Option<Vec<u8>> fails { A2aError } {
+    std.sync.Shared.with_mutex(state, |mut st| {
+        let len = st.pending.len()
+        if len == 0u64 {
+            return Option.None
+        }
+        if len > MAX_FRAME_BYTES {
+            fail A2aError.InvalidFrame { detail: "NDJSON frame exceeds 1 MiB limit" }
+        }
+        let line_end = if st.pending[len - 1u64] == '\r' { len - 1u64 } else { len }
+        let line = st.pending.slice(0u64, line_end)
+        st.pending = []
+        Option.Some(line)
+    })
+}
+
+/// Stateful newline-delimited stdio transport preserving unread pipelined bytes
+/// across `recv_frame()` calls and enforcing `MAX_FRAME_BYTES`.
+pub layer StdioAgentTransport: AgentTransport needs { std.sys.Stdio } {
+    let rx_state: std.sync.Shared<std.sync.Mutex<StdioRxState>> =
+        std.sync.Shared.new_mutex<StdioRxState>(stdio_rx_empty())
+    fn send_frame(frame: str) fails { A2aError } {
+        let buf = std.bytes.Bytes.with_capacity(frame.len() + 1u64)
+        buf.push_str(frame)
+        if !frame.ends_with("\n") {
+            buf.push_byte('\n')
+        }
+        try {
+            std.sys.Stdio.write_out(buf.view_of())?
+        } catch {
+            e => fail .InvalidFrame { detail: "stdout write error: $e" }
+        }
+    }
+    fn recv_frame() -> str fails { A2aError } {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        loop {
+            match stdio_rx_pop_line(rx_state)? {
+                .Some(line_bytes) => {
+                    return try { std.text.from_utf8_slice(line_bytes.view_of())? } catch {
+                        std.Malformed { .. } => fail .InvalidFrame { detail: "invalid UTF-8 frame on stdin" }
+                    }
+                }
+                .None => {}
+            }
+            chunk.clear()
+            let n = try {
+                std.sys.Stdio.read_in_max(mut chunk, 4096u64)?
+            } catch {
+                e => fail .InvalidFrame { detail: "stdin read error: $e" }
+            }
+            if n == 0u64 {
+                match stdio_rx_drain_eof(rx_state)? {
+                    .Some(rem_bytes) => {
+                        return try { std.text.from_utf8_slice(rem_bytes.view_of())? } catch {
+                            std.Malformed { .. } => fail .InvalidFrame { detail: "invalid UTF-8 frame on stdin" }
+                        }
+                    }
+                    .None => fail .TransportClosed
+                }
+            }
+            stdio_rx_append(rx_state, chunk.view_of())?
+        }
+    }
+}
+
+fn flush_stdio(mut out: std.bytes.Bytes) -> () needs { std.sys.Stdio } fails { A2aError } {
+    if !out.is_empty() {
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            e => fail .InvalidFrame { detail: "stdout write error: $e" }
+        }
+        out.clear()
+    }
+}
+
+priv fn run_stdio_loop(caps: SandboxCaps) -> u64 needs { std.sys.Stdio, TaskStoreCap, PushNotifyCap } fails { A2aError } {
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(STDIO_BUF_CAP)
+    let out = std.bytes.Bytes.with_capacity(STDIO_OUT_CAP)
+    let handled: u64 = 0u64
+    let scan_from: u64 = 0u64
+
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in_max(mut chunk, STDIO_BUF_CAP)?
+        } catch {
+            e => fail .InvalidFrame { detail: "stdin read error: $e" }
+        }
+        if n == 0u64 {
+            if !pending.is_empty() {
+                if pending.len() > MAX_FRAME_BYTES {
+                    fail .InvalidFrame { detail: "NDJSON frame exceeds 1 MiB limit" }
+                }
+                handled += handle_a2a_frame(pending.view_of(), caps, mut out)
+                pending.clear()
+                flush_stdio(mut out)?
+            }
+            break
+        }
+        if pending.is_empty() {
+            let view = chunk.view_of()
+            let vlen = view.len()
+            let line_start: u64 = 0u64
+            loop {
+                let nl = std.bytes.find_byte(view, line_start, vlen, '\n')
+                if nl >= vlen {
+                    break
+                }
+                if nl - line_start > MAX_FRAME_BYTES {
+                    flush_stdio(mut out)?
+                    fail .InvalidFrame { detail: "NDJSON frame exceeds 1 MiB limit" }
+                }
+                handled += handle_a2a_frame(view[line_start..nl], caps, mut out)
+                if out.len() >= STDIO_FLUSH_HIGH_WATER {
+                    flush_stdio(mut out)?
+                }
+                line_start = nl + 1u64
+            }
+            flush_stdio(mut out)?
+            if line_start < vlen {
+                let rem = vlen - line_start
+                if rem > MAX_FRAME_BYTES {
+                    fail .InvalidFrame { detail: "NDJSON frame exceeds 1 MiB limit" }
+                }
+                pending.push_bytes(view[line_start..vlen])
+                scan_from = rem
+            }
+        } else {
+            pending.push_bytes(chunk.view_of())
+            let view = pending.view_of()
+            let vlen = view.len()
+            let line_start: u64 = 0u64
+            let search_at = scan_from
+            loop {
+                let nl = std.bytes.find_byte(view, search_at, vlen, '\n')
+                if nl >= vlen {
+                    break
+                }
+                if nl - line_start > MAX_FRAME_BYTES {
+                    flush_stdio(mut out)?
+                    fail .InvalidFrame { detail: "NDJSON frame exceeds 1 MiB limit" }
+                }
+                handled += handle_a2a_frame(view[line_start..nl], caps, mut out)
+                if out.len() >= STDIO_FLUSH_HIGH_WATER {
+                    flush_stdio(mut out)?
+                }
+                line_start = nl + 1u64
+                search_at = line_start
+            }
+            flush_stdio(mut out)?
+            if line_start > 0u64 {
+                if line_start >= vlen {
+                    pending.clear()
+                    scan_from = 0u64
+                } else {
+                    let rem_buf = std.bytes.Bytes.with_capacity(vlen - line_start)
+                    rem_buf.push_bytes(view[line_start..vlen])
+                    pending = rem_buf
+                    scan_from = pending.len()
+                }
+            } else {
+                if vlen > MAX_FRAME_BYTES {
+                    fail .InvalidFrame { detail: "NDJSON frame exceeds 1 MiB limit" }
+                }
+                scan_from = vlen
+            }
+        }
+    }
+    handled
+}
+
+/// Runs the stateful A2A JSON-RPC 2.0 NDJSON server over `std.sys.Stdio`.
+pub fn run_stdio_a2a_server(allow_push: bool) -> u64 needs { std.sys.Stdio } fails { A2aError } {
+    let caps = SandboxCaps {
+        push_notifications: allow_push,
+        streaming: true,
+    }
+    if allow_push {
+        provide { InMemoryTaskStoreCap, MockPushNotifyCap } {
+            run_stdio_loop(caps)?
+        }
+    } else {
+        provide { InMemoryTaskStoreCap, DeniedPushNotifyCap } {
+            run_stdio_loop(caps)?
+        }
+    }
+}
+
+// ============================================================================
+// Native `blood bench` Benchmarks
+// ============================================================================
+
+pub fn bench_a2a_tasks_send(mut b: std.perf.Bencher) -> u64 {
+    let payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tasks/send\",\"params\":{\"id\":\"task-bench-1\",\"sessionId\":\"sess-bench\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"Benchmark A2A task dispatch\"}]}}}\n"
+    let payload_bytes = std.bytes.of_str(payload)
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let _ = dispatch_a2a_ndjson(payload_bytes.view_of(), CAP_PUSH_NOTIFY, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_a2a_validate_card(mut b: std.perf.Bencher) -> u64 {
+    let card_buf = std.bytes.Bytes.with_capacity(1024u64)
+    encode_agent_card_json(default_agent_card(), mut card_buf)
+    let card_bytes = card_buf.view_of()
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let report = validate_agent_card_json(card_bytes)
+        encode_validation_report_json(report, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}

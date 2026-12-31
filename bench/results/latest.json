@@ -1,0 +1,45 @@
+{
+  "version": "0.9.0",
+  "platform": "Windows x64",
+  "runtimes": {
+    "blood": "0.0.28",
+    "node": "v24.24.0",
+    "python": "Python 3.15.3"
+  },
+  "wasm": {
+    "rawBytes": 202990,
+    "gzipBytes": 85353,
+    "brotliBytes": 70810,
+    "importsCount": 0,
+    "exports": [
+      "memory",
+      "__wasm_call_ctors",
+      "blood_alloc",
+      "blood_free",
+      "__blood_last_trap_ptr",
+      "a2a_dispatch",
+      "a2a_validate_card"
+    ]
+  },
+  "inproc": {
+    "iterations": 2000,
+    "rounds": 5,
+    "tasks_send_ns": {
+      "blood_native": 1581.8,
+      "blood_wasm": 5359.3,
+      "node_js": 2222.8,
+      "python": 8799.4
+    },
+    "validate_card_ns": {
+      "blood_native": 2850.3,
+      "blood_wasm": 4996.3,
+      "node_js": 2275.5,
+      "python": 9979.5
+    }
+  },
+  "stdio_500_frames_ms": {
+    "blood_native": 6.65,
+    "node_js": 36.82,
+    "python": 44.82
+  }
+}
