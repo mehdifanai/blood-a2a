@@ -15,14 +15,24 @@
   <a href="https://mehdifanai.github.io/blood-a2a/">Live WASM Playground</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
   <a href="bench/README.md">Benchmarks</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="https://github.com/mehdifanai/blood-a2a/releases">Releases</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/mehdifanai/blood-a2a/releases"><img src="https://img.shields.io/badge/Release-v0.9.1-dc1f3a" alt="Release v0.9.1" /></a>
+  <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/Blood-0.0.28-dc1f3a" alt="Blood 0.0.28" /></a>
+  <a href="https://github.com/mehdifanai/blood-a2a/actions"><img src="https://github.com/mehdifanai/blood-a2a/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="https://github.com/mehdifanai/blood-a2a/actions/workflows/blood-scan.yml"><img src="https://github.com/mehdifanai/blood-a2a/actions/workflows/blood-scan.yml/badge.svg?branch=main" alt="Blood Scan" /></a>
+  <a href="https://mehdifanai.github.io/blood-a2a/"><img src="https://img.shields.io/badge/WASM-0_host_imports-141312?labelColor=dc1f3a" alt="Zero-import WASM" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-141312" alt="MIT License" /></a>
 </p>
 
 ---
 
 ## Why `blood-a2a`
 
-Multi-agent systems exchanging [Agent2Agent (A2A)](https://github.com/google/A2A) JSON-RPC 2.0 frames face three recurring failure modes: malformed `/.well-known/agent.json` capability cards discovered at runtime, illegal task state resurrection after terminal states (`completed`, `failed`, `canceled`), and ambient authority over outbound push notification webhooks.
+Multi-agent systems exchanging [Agent2Agent (A2A)](https://github.com/a2aproject/A2A) JSON-RPC 2.0 frames face three recurring failure modes: malformed `/.well-known/agent.json` capability cards discovered at runtime, illegal task state resurrection after terminal states (`completed`, `failed`, `canceled`), and ambient authority over outbound push notification webhooks.
 
 `blood-a2a` implements the A2A v0.1.0 protocol surface directly in [Blood `v0.0.28`](https://blood-lang.org) with zero external runtime dependencies:
 
@@ -30,7 +40,7 @@ Multi-agent systems exchanging [Agent2Agent (A2A)](https://github.com/google/A2A
 - **Typed Task State Machine (`TaskState`, `is_valid_transition`, `transition_task`)**: Models `Submitted`, `Working`, `InputRequired`, `Completed`, `Failed`, and `Canceled` with timestamped transition history. Terminal states are strictly absorbing (checked across 300 randomized state-transition sequences via `pkg/verify`).
 - **A2A JSON-RPC 2.0 Wire Engine**: Handles `agent/card` (dynamically reflecting active `pushNotifications` and `streaming` capability layers), `tasks/send`, `tasks/get` (with `historyLength`), `tasks/cancel`, `tasks/pushNotification/set`, `tasks/pushNotification/get`, and `tasks/sendSubscribe` (SSE framing). Supports `u64`, signed `i64`, and `str` Request IDs (returning `-32600` on invalid ID types and `-32700` on trailing garbage), ordered `Part` unions (`Text`, `File`, `Data`), `ArtifactBuilder`, and A2A error codes `-32001` through `-32005` alongside standard JSON-RPC `-32700` to `-32603`.
 - **Compile-Time Algebraic-Effect Boundaries**: Separates `service TaskStoreCap`, `service PushNotifyCap`, and `service AgentTransport`. Ships with stateful `InMemoryTaskStoreCap`, fail-closed `DeniedPushNotifyCap` (`-32003`), and `MockPushNotifyCap`, plus `inspect_task_readonly` (`needs { TaskStoreCap }`) which statically cannot invoke `PushNotifyCap`.
-- **Zero-Import WebAssembly (`docs/blood_a2a.wasm`)**: Compiles with `--opt z --lto full` to `202,990 B` raw (`85,353 B` gzip, `70,810 B` Brotli) with **`0` host imports**, exporting `a2a_dispatch` and `a2a_validate_card`.
+- **Zero-Import WebAssembly (`blood_a2a.wasm`)**: Built fresh in CI/Pages and published on [GitHub Releases](https://github.com/mehdifanai/blood-a2a/releases) (`--opt z --lto full`, `202,990 B` raw / `85,353 B` gzip / `70,810 B` Brotli in `v0.9.0`) with **`0` host imports**, exporting `a2a_dispatch` and `a2a_validate_card`.
 
 ## Quick Start
 
@@ -57,10 +67,12 @@ printf '{"jsonrpc":"2.0","id":1,"method":"tasks/send","params":{"id":"t1","metad
 
 ### Build the zero-import WebAssembly module
 
+Prebuilt `blood_a2a.wasm` is attached to each [GitHub Release](https://github.com/mehdifanai/blood-a2a/releases) and built fresh during GitHub Pages deployment, or compile it locally:
+
 ```bash
 blood build --release --opt z --lto full \
   --target wasm32-unknown-unknown --emit cdylib \
-  -o docs/blood_a2a.wasm blood_a2a_wasm.a2a_dispatch
+  -o blood_a2a.wasm blood_a2a_wasm.a2a_dispatch
 ```
 
 ## Fair Peer Benchmarks

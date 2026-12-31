@@ -4,6 +4,13 @@ All notable changes to `blood-a2a` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-31
+
+### Changed
+- **Source-only repository hygiene:** Removed committed `docs/blood_a2a.wasm` from git and added `.blood-db/` and `*.wasm` to `.gitignore`.
+- **Fresh zero-import WASM in GitHub Pages & CI:** Updated `.github/workflows/pages.yml` to install Blood `v0.0.28`, compile `_site/blood_a2a.wasm` fresh (`--release --opt z --lto full`), and verify `0` imports and required exports before deploying. Scoped WASM verification and `bench/bench_a2a.mjs "$RUNNER_TEMP/blood_a2a.wasm"` in `.github/workflows/ci.yml` to Linux, and allowed `bench/bench_a2a.mjs` to accept a custom WASM path argument.
+- **Release & docs polish:** Switched `.github/workflows/release.yml` to `blood test --release`, added CI/scan/release badges to `README.md`, and updated the upstream A2A link to `https://github.com/a2aproject/A2A`.
+
 ## [0.9.0] - 2026-12-31
 
 ### Added

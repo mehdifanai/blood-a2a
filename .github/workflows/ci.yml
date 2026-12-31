@@ -57,32 +57,29 @@ jobs:
           set -euo pipefail
           blood build --release --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o "$RUNNER_TEMP/blood_a2a.wasm" blood_a2a_wasm.a2a_dispatch
           test -s "$RUNNER_TEMP/blood_a2a.wasm"
-      - name: Verify zero-import WASM exports and native/peer conformance
+      - name: Verify zero-import WASM exports and native/peer conformance (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           node --input-type=module <<'EOF'
           import fs from "node:fs";
-          const targets = ["docs/blood_a2a.wasm"];
-          const built = `${process.env.RUNNER_TEMP}/blood_a2a.wasm`;
-          if (fs.existsSync(built)) targets.push(built);
-          for (const wasmPath of targets) {
-            const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));
-            const imports = WebAssembly.Module.imports(mod);
-            const exportsList = WebAssembly.Module.exports(mod).map((e) => e.name);
-            if (imports.length !== 0) {
-              throw new Error(`${wasmPath}: expected 0 WASM imports, got ${imports.length}`);
-            }
-            for (const required of ["memory", "blood_alloc", "blood_free", "a2a_dispatch", "a2a_validate_card"]) {
-              if (!exportsList.includes(required)) {
-                throw new Error(`${wasmPath}: missing required WASM export ${required}`);
-              }
-            }
-            console.log(`Zero-import WASM verified: ${wasmPath} (${exportsList.length} exports)`);
+          const wasmPath = `${process.env.RUNNER_TEMP}/blood_a2a.wasm`;
+          const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));
+          const imports = WebAssembly.Module.imports(mod);
+          const exportsList = WebAssembly.Module.exports(mod).map((e) => e.name);
+          if (imports.length !== 0) {
+            throw new Error(`${wasmPath}: expected 0 WASM imports, got ${imports.length}`);
           }
+          for (const required of ["memory", "blood_alloc", "blood_free", "a2a_dispatch", "a2a_validate_card"]) {
+            if (!exportsList.includes(required)) {
+              throw new Error(`${wasmPath}: missing required WASM export ${required}`);
+            }
+          }
+          console.log(`Zero-import WASM verified: ${wasmPath} (${exportsList.length} exports)`);
           EOF
           python3 --version || true
-          node bench/bench_a2a.mjs
+          node bench/bench_a2a.mjs "$RUNNER_TEMP/blood_a2a.wasm"
       - name: Smoke-test native NDJSON stdio server (fail-closed & --allow-push)
         shell: bash
         run: |
